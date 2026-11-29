@@ -17,7 +17,7 @@ from pydantic import BaseModel
 import httpx
 import uvicorn
 
-BOT_TOKEN = "9248008736:AAH4CG2wd7-GvQIJWgdknT-yWcN0fOGPyNE"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9248008736:AAH4CG2wd7-GvQIJWgdknT-yWcN0fOGPyNE")
 WEBAPP_URL = os.getenv("RENDER_EXTERNAL_URL", "https://example.com")
 
 CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "")
@@ -66,7 +66,7 @@ USDT_UPGRADES = {
     },
 }
 
-conn = sqlite3.connect("miner.db", check_same_thread=False)
+conn = sqlite3.connect("miner_v2.db", check_same_thread=False)
 cur = conn.cursor()
 cur.execute("""
 CREATE TABLE IF NOT EXISTS users (
@@ -116,6 +116,8 @@ def get_user_dict(user_id: int):
         (user_id,),
     )
     r = cur.fetchone()
+    if not r:
+        return None
     return {
         "user_id": r[0],
         "username": r[1],
@@ -325,7 +327,6 @@ HTML_PAGE = """<!DOCTYPE html>
     :root {
       --bg: #050811;
       --surface: rgba(15, 23, 42, 0.72);
-      --surface-2: rgba(30, 41, 59, 0.65);
       --border: rgba(148, 163, 184, 0.14);
       --border-hi: rgba(56, 189, 248, 0.35);
       --cyan: #38bdf8;
@@ -354,347 +355,58 @@ HTML_PAGE = """<!DOCTYPE html>
       user-select: none;
     }
     .mono { font-family: var(--num); font-variant-numeric: tabular-nums; }
-
     .header-card {
       background: linear-gradient(160deg, rgba(20, 30, 54, 0.85), rgba(10, 15, 28, 0.9));
       border: 1px solid var(--border);
       border-radius: 20px;
       padding: 14px 16px;
-      backdrop-filter: blur(16px);
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
     }
-    .header-top {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-    }
-    .brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      font-size: 11px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--muted);
-    }
-    .live-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--emerald);
-      box-shadow: 0 0 8px var(--emerald);
-      animation: pulse 2s infinite;
-    }
-    @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.45; transform: scale(0.85); }
-    }
-    .auto-badge {
-      font-size: 11px;
-      font-weight: 700;
-      color: #a5f3fc;
-      background: rgba(56, 189, 248, 0.12);
-      border: 1px solid rgba(56, 189, 248, 0.25);
-      padding: 3px 9px;
-      border-radius: 999px;
-    }
-    .balance-main {
-      margin-top: 6px;
-      font-size: 27px;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-      background: linear-gradient(90deg, #ffffff, #7dd3fc 70%, #a5b4fc);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-    }
-    .balance-unit {
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--cyan);
-      -webkit-text-fill-color: var(--cyan);
-      margin-left: 4px;
-    }
-    .metrics-strip {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 8px;
-      margin-top: 12px;
-      padding-top: 10px;
-      border-top: 1px solid var(--border);
-    }
-    .metric-item {
-      background: rgba(2, 6, 23, 0.45);
-      border: 1px solid rgba(148, 163, 184, 0.08);
-      border-radius: 12px;
-      padding: 8px 10px;
-    }
-    .metric-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .header-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); }
+    .auto-badge { font-size: 11px; font-weight: 700; color: #a5f3fc; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.25); padding: 3px 9px; border-radius: 999px; }
+    .balance-main { margin-top: 6px; font-size: 27px; font-weight: 800; color: #ffffff; }
+    .balance-unit { font-size: 13px; font-weight: 700; color: var(--cyan); margin-left: 4px; }
+    .metrics-strip { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+    .metric-item { background: rgba(2, 6, 23, 0.45); border: 1px solid rgba(148, 163, 184, 0.08); border-radius: 12px; padding: 8px 10px; }
+    .metric-k { font-size: 10px; text-transform: uppercase; color: var(--muted); }
     .metric-v { font-size: 12px; font-weight: 700; color: #e2e8f0; margin-top: 2px; }
-
-    .tabs {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 5px;
-      background: rgba(11, 17, 32, 0.88);
-      padding: 4px;
-      border-radius: 16px;
-      border: 1px solid var(--border);
-    }
-    .tab-btn {
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      padding: 10px 6px;
-      border-radius: 12px;
-      font-weight: 700;
-      font-size: 12px;
-      cursor: pointer;
-      transition: all 0.18s ease;
-    }
-    .tab-btn.active {
-      background: linear-gradient(145deg, rgba(30, 41, 59, 0.95), rgba(15, 23, 42, 0.95));
-      color: var(--text);
-      border-color: var(--border-hi);
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-    }
-
+    .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; background: rgba(11, 17, 32, 0.88); padding: 4px; border-radius: 16px; border: 1px solid var(--border); }
+    .tab-btn { border: 1px solid transparent; background: transparent; color: var(--muted); padding: 10px 6px; border-radius: 12px; font-weight: 700; font-size: 12px; cursor: pointer; }
+    .tab-btn.active { background: #1e293b; color: var(--text); border-color: var(--border-hi); }
     .panel { display: none; flex-direction: column; gap: 12px; flex: 1; }
-    .panel.active { display: flex; animation: fadeIn 0.2s ease; }
-    @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(4px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    .hero-mine {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 20px;
-      padding: 6px 0;
-    }
-    .mine-wrap {
-      position: relative;
-      width: 224px;
-      height: 224px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .ring-glow {
-      position: absolute;
-      inset: 4px;
-      border-radius: 50%;
-      background: conic-gradient(from 0deg, rgba(56, 189, 248, 0.55), rgba(129, 140, 248, 0.15), rgba(56, 189, 248, 0.55));
-      filter: blur(10px);
-      opacity: 0.65;
-      animation: spinSlow 9s linear infinite;
-      pointer-events: none;
-    }
-    @keyframes spinSlow {
-      to { transform: rotate(360deg); }
-    }
-    .mine-btn {
-      position: relative;
-      width: 204px;
-      height: 204px;
-      border-radius: 50%;
-      border: 1.5px solid rgba(125, 211, 252, 0.55);
-      background:
-        radial-gradient(circle at 35% 25%, rgba(56, 189, 248, 0.28), transparent 58%),
-        radial-gradient(circle at 75% 80%, rgba(129, 140, 248, 0.22), transparent 60%),
-        linear-gradient(160deg, #16233f, #070b14 78%);
-      color: var(--text);
-      cursor: pointer;
-      box-shadow:
-        0 16px 40px rgba(2, 6, 23, 0.75),
-        inset 0 1px 1px rgba(255, 255, 255, 0.25),
-        inset 0 -10px 24px rgba(56, 189, 248, 0.12);
-      transition: transform 0.06s ease, box-shadow 0.15s ease;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-    }
-    .mine-btn:active {
-      transform: scale(0.94);
-      box-shadow:
-        0 8px 24px rgba(56, 189, 248, 0.35),
-        inset 0 0 28px rgba(56, 189, 248, 0.25);
-    }
-    .mine-icon { font-size: 28px; line-height: 1; }
-    .mine-title { font-size: 18px; font-weight: 800; letter-spacing: 0.06em; }
-    .mine-sub {
-      font-size: 12px;
-      font-weight: 700;
-      color: #7dd3fc;
-      background: rgba(56, 189, 248, 0.12);
-      padding: 3px 10px;
-      border-radius: 999px;
-    }
-
-    .float-gain {
-      position: absolute;
-      pointer-events: none;
-      font-weight: 800;
-      font-size: 13px;
-      color: #7dd3fc;
-      text-shadow: 0 2px 12px rgba(56, 189, 248, 0.55);
-      animation: floatUp 0.72s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-    }
-    @keyframes floatUp {
-      0% { opacity: 1; transform: translateY(0) scale(0.95); }
-      100% { opacity: 0; transform: translateY(-76px) scale(1.06); }
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      padding: 14px 15px;
-      backdrop-filter: blur(12px);
-    }
+    .panel.active { display: flex; }
+    .hero-mine { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; }
+    .mine-wrap { position: relative; width: 224px; height: 224px; display: flex; align-items: center; justify-content: center; }
+    .mine-btn { position: relative; width: 204px; height: 204px; border-radius: 50%; border: 2px solid rgba(125, 211, 252, 0.55); background: radial-gradient(circle at 35% 25%, rgba(56, 189, 248, 0.28), transparent 58%), linear-gradient(160deg, #16233f, #070b14 78%); color: var(--text); cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
+    .mine-btn:active { transform: scale(0.94); }
+    .mine-icon { font-size: 28px; }
+    .mine-title { font-size: 18px; font-weight: 800; }
+    .mine-sub { font-size: 12px; font-weight: 700; color: #7dd3fc; background: rgba(56, 189, 248, 0.12); padding: 3px 10px; border-radius: 999px; }
+    .float-gain { position: absolute; pointer-events: none; font-weight: 800; font-size: 13px; color: #7dd3fc; animation: floatUp 0.72s ease-out forwards; }
+    @keyframes floatUp { 0% { opacity: 1; transform: translateY(0); } 100% { opacity: 0; transform: translateY(-76px); } }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 14px 15px; }
     .energy-card { width: 100%; max-width: 390px; }
-    .energy-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--muted);
-      margin-bottom: 8px;
-    }
-    .energy-track {
-      height: 10px;
-      border-radius: 999px;
-      background: rgba(2, 6, 23, 0.85);
-      border: 1px solid rgba(148, 163, 184, 0.12);
-      overflow: hidden;
-    }
-    .energy-fill {
-      height: 100%;
-      width: 100%;
-      border-radius: 999px;
-      background: linear-gradient(90deg, var(--cyan), var(--indigo));
-      box-shadow: 0 0 14px rgba(56, 189, 248, 0.45);
-      transition: width 0.22s ease;
-    }
-
-    .upgrade-card {
-      background: linear-gradient(155deg, rgba(18, 27, 46, 0.88), rgba(10, 15, 28, 0.92));
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      padding: 14px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
+    .energy-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; }
+    .energy-track { height: 10px; border-radius: 999px; background: rgba(2, 6, 23, 0.85); overflow: hidden; }
+    .energy-fill { height: 100%; width: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--cyan), var(--indigo)); transition: width 0.22s ease; }
+    .upgrade-card { background: rgba(18, 27, 46, 0.88); border: 1px solid var(--border); border-radius: 18px; padding: 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .upgrade-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .upgrade-title { font-weight: 800; font-size: 15px; color: var(--text); }
-    .count-pill {
-      font-size: 11px;
-      font-weight: 700;
-      color: #cbd5e1;
-      background: rgba(148, 163, 184, 0.14);
-      padding: 2px 8px;
-      border-radius: 999px;
-    }
-    .upgrade-desc { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.35; }
+    .upgrade-title { font-weight: 800; font-size: 15px; }
+    .count-pill { font-size: 11px; font-weight: 700; color: #cbd5e1; background: rgba(148, 163, 184, 0.14); padding: 2px 8px; border-radius: 999px; }
+    .upgrade-desc { font-size: 12px; color: var(--muted); margin-top: 4px; }
     .upgrade-bonus { font-size: 11px; color: #7dd3fc; margin-top: 7px; font-weight: 700; }
-    .buy-btn {
-      border: none;
-      border-radius: 13px;
-      padding: 12px 14px;
-      background: linear-gradient(135deg, var(--usdt), #047857);
-      color: #ffffff;
-      font-weight: 800;
-      font-size: 12px;
-      cursor: pointer;
-      white-space: nowrap;
-      box-shadow: 0 6px 18px rgba(38, 161, 123, 0.28);
-      transition: transform 0.08s ease;
-    }
-    .buy-btn:active { transform: scale(0.96); }
-
-    .check-box {
-      display: none;
-      flex-direction: column;
-      gap: 9px;
-      background: rgba(38, 161, 123, 0.14);
-      border: 1px solid rgba(52, 211, 153, 0.38);
-      border-radius: 16px;
-      padding: 13px;
-      font-size: 13px;
-      line-height: 1.4;
-    }
-    .check-btn {
-      border: none;
-      border-radius: 11px;
-      padding: 10px 12px;
-      background: linear-gradient(135deg, #38bdf8, #0284c7);
-      color: #04101d;
-      font-weight: 800;
-      font-size: 13px;
-      cursor: pointer;
-    }
-
+    .buy-btn { border: none; border-radius: 13px; padding: 12px 14px; background: linear-gradient(135deg, var(--usdt), #047857); color: #ffffff; font-weight: 800; font-size: 12px; cursor: pointer; white-space: nowrap; }
+    .check-box { display: none; flex-direction: column; gap: 9px; background: rgba(38, 161, 123, 0.14); border: 1px solid rgba(52, 211, 153, 0.38); border-radius: 16px; padding: 13px; font-size: 13px; }
+    .check-btn { border: none; border-radius: 11px; padding: 10px 12px; background: #38bdf8; color: #04101d; font-weight: 800; font-size: 13px; cursor: pointer; }
     .section-title { font-weight: 800; font-size: 15px; }
     .ref-top { display: flex; justify-content: space-between; align-items: center; }
     .ref-counter { font-size: 14px; font-weight: 800; color: var(--cyan); }
-    .ref-bar-wrap { margin-top: 10px; }
-    .ref-link-box {
-      background: rgba(2, 6, 23, 0.75);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 10px 12px;
-      font-size: 12px;
-      color: #93c5fd;
-      word-break: break-all;
-      margin-top: 10px;
-    }
-    .sec-btn {
-      width: 100%;
-      margin-top: 10px;
-      border: 1px solid var(--border-hi);
-      border-radius: 12px;
-      padding: 11px;
-      background: rgba(56, 189, 248, 0.12);
-      color: #e0f2fe;
-      font-weight: 700;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    .input-field {
-      width: 100%;
-      margin-top: 10px;
-      background: rgba(2, 6, 23, 0.75);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px 13px;
-      color: var(--text);
-      font-size: 14px;
-      outline: none;
-    }
-    .input-field:focus { border-color: var(--cyan); }
-    .withdraw-btn {
-      width: 100%;
-      margin-top: 12px;
-      border: none;
-      border-radius: 13px;
-      padding: 13px;
-      background: linear-gradient(135deg, #38bdf8, #4f46e5);
-      color: #ffffff;
-      font-weight: 800;
-      font-size: 14px;
-      cursor: pointer;
-      box-shadow: 0 8px 22px rgba(56, 189, 248, 0.25);
-    }
-    .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.45; }
+    .ref-link-box { background: rgba(2, 6, 23, 0.75); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; font-size: 12px; color: #93c5fd; word-break: break-all; margin-top: 10px; }
+    .sec-btn { width: 100%; margin-top: 10px; border: 1px solid var(--border-hi); border-radius: 12px; padding: 11px; background: rgba(56, 189, 248, 0.12); color: #e0f2fe; font-weight: 700; font-size: 13px; cursor: pointer; }
+    .input-field { width: 100%; margin-top: 10px; background: rgba(2, 6, 23, 0.75); border: 1px solid var(--border); border-radius: 12px; padding: 12px 13px; color: var(--text); font-size: 14px; }
+    .withdraw-btn { width: 100%; margin-top: 12px; border: none; border-radius: 13px; padding: 13px; background: linear-gradient(135deg, #38bdf8, #4f46e5); color: #ffffff; font-weight: 800; font-size: 14px; cursor: pointer; }
+    .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
     .ok-tag { color: var(--emerald); font-weight: 700; }
     .warn-tag { color: var(--amber); font-weight: 700; }
   </style>
@@ -702,24 +414,13 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
   <div class="header-card">
     <div class="header-top">
-      <div class="brand">
-        <span class="live-dot"></span>
-        <span>GRAM MINER</span>
-      </div>
+      <div class="brand"><span class="live-dot"></span><span>GRAM MINER</span></div>
       <div class="auto-badge mono" id="autoBadge">+0.0000001/с</div>
     </div>
-    <div class="balance-main mono">
-      <span id="gramBalance">0.0000000</span><span class="balance-unit">GRAM</span>
-    </div>
+    <div class="balance-main mono"><span id="gramBalance">0.0000000</span><span class="balance-unit">GRAM</span></div>
     <div class="metrics-strip">
-      <div class="metric-item">
-        <div class="metric-k">Сила тапа</div>
-        <div class="metric-v mono" id="tapRate">+0.0000001</div>
-      </div>
-      <div class="metric-item">
-        <div class="metric-k">Рефералы</div>
-        <div class="metric-v mono" id="headerRefs">0 / 15</div>
-      </div>
+      <div class="metric-item"><div class="metric-k">Сила тапа</div><div class="metric-v mono" id="tapRate">+0.0000001</div></div>
+      <div class="metric-item"><div class="metric-k">Рефералы</div><div class="metric-v mono" id="headerRefs">0 / 15</div></div>
     </div>
   </div>
 
@@ -732,7 +433,6 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="panel active" id="panel-mine">
     <div class="hero-mine">
       <div class="mine-wrap" id="mineWrap">
-        <div class="ring-glow"></div>
         <button class="mine-btn" id="mineBtn">
           <span class="mine-icon">⛏</span>
           <span class="mine-title">ДОБЫТЬ</span>
@@ -740,13 +440,8 @@ HTML_PAGE = """<!DOCTYPE html>
         </button>
       </div>
       <div class="card energy-card">
-        <div class="energy-head">
-          <span>⚡ Энергия ядра</span>
-          <span class="mono" id="energyText">0 / 0</span>
-        </div>
-        <div class="energy-track">
-          <div class="energy-fill" id="energyFill"></div>
-        </div>
+        <div class="energy-head"><span>⚡ Энергия ядра</span><span class="mono" id="energyText">0 / 0</span></div>
+        <div class="energy-track"><div class="energy-fill" id="energyFill"></div></div>
       </div>
     </div>
   </div>
@@ -766,11 +461,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="ref-counter mono" id="refProgress">0 / 15</div>
       </div>
       <div class="hint">Пригласите минимум <b>15 друзей</b>, чтобы открыть доступ к выводу GRAM.</div>
-      <div class="ref-bar-wrap">
-        <div class="energy-track">
-          <div class="energy-fill" id="refFill" style="width: 0%;"></div>
-        </div>
-      </div>
+      <div class="energy-track" style="margin-top:10px;"><div class="energy-fill" id="refFill" style="width:0%;"></div></div>
       <div class="ref-link-box mono" id="refLinkBox">Загрузка ссылки...</div>
       <button class="sec-btn" id="copyRefBtn">Скопировать реферальную ссылку</button>
     </div>
@@ -788,7 +479,7 @@ HTML_PAGE = """<!DOCTYPE html>
     const tg = window.Telegram.WebApp;
     tg.expand();
     const API_URL = window.location.origin;
-    const initData = tg.initData;
+    const initData = tg.initData || "";
 
     const UPGRADES = [
       { id: "rig_mk1", title: "ASIC Rig v1", desc: "Увеличивает клик, автомайнинг и запас энергии", price: 1.0, addPower: "+0.0000005", addAuto: "+0.0000005", addEnergy: "+500" },
@@ -830,10 +521,7 @@ HTML_PAGE = """<!DOCTYPE html>
         card.className = "upgrade-card";
         card.innerHTML = `
           <div>
-            <div class="upgrade-head">
-              <span class="upgrade-title">${u.title}</span>
-              <span class="count-pill mono">x${count}</span>
-            </div>
+            <div class="upgrade-head"><span class="upgrade-title">${u.title}</span><span class="count-pill mono">x${count}</span></div>
             <div class="upgrade-desc">${u.desc}</div>
             <div class="upgrade-bonus mono">Клик ${u.addPower} • Авто ${u.addAuto}/с • Энергия ${u.addEnergy}</div>
           </div>
@@ -853,11 +541,8 @@ HTML_PAGE = """<!DOCTYPE html>
 
       document.getElementById("refProgress").textContent = `${refs} / ${reqRefs}`;
       document.getElementById("headerRefs").textContent = `${refs} / ${reqRefs}`;
-      const refPct = Math.max(0, Math.min(100, (refs / Math.max(1, reqRefs)) * 100));
-      document.getElementById("refFill").style.width = `${refPct}%`;
-
-      const refLink = `https://t.me/${botUsername}?start=ref_${state.user_id}`;
-      document.getElementById("refLinkBox").textContent = refLink;
+      document.getElementById("refFill").style.width = `${Math.max(0, Math.min(100, (refs / Math.max(1, reqRefs)) * 100))}%`;
+      document.getElementById("refLinkBox").textContent = `https://t.me/${botUsername}?start=ref_${state.user_id}`;
 
       const refsOk = refs >= reqRefs;
       const balOk = bal >= minW;
@@ -875,8 +560,7 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("autoBadge").textContent = `+${autoStr}/с`;
       document.getElementById("mineSub").textContent = `+${tapStr}`;
       document.getElementById("energyText").textContent = `${state.energy} / ${state.max_energy}`;
-      const pct = Math.max(0, Math.min(100, (state.energy / Math.max(1, state.max_energy)) * 100));
-      document.getElementById("energyFill").style.width = `${pct}%`;
+      document.getElementById("energyFill").style.width = `${Math.max(0, Math.min(100, (state.energy / Math.max(1, state.max_energy)) * 100))}%`;
       renderUpgrades();
       renderRefAndWithdraw();
     }
@@ -893,15 +577,18 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function loadState() {
-      const res = await fetch(`${API_URL}/api/state`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ init_data: initData })
-      });
-      if (res.ok) {
-        state = await res.json();
-        render();
-      }
+      if (!initData) return;
+      try {
+        const res = await fetch(`${API_URL}/api/state`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ init_data: initData })
+        });
+        if (res.ok) {
+          state = await res.json();
+          render();
+        }
+      } catch (e) {}
     }
 
     document.getElementById("mineBtn").addEventListener("click", (e) => {
@@ -926,6 +613,7 @@ HTML_PAGE = """<!DOCTYPE html>
     }, 1000);
 
     setInterval(async () => {
+      if (!initData) return;
       if (pendingTaps > 0) {
         const sendCount = Math.min(pendingTaps, 50);
         pendingTaps -= sendCount;
@@ -980,7 +668,6 @@ HTML_PAGE = """<!DOCTYPE html>
         activeInvoiceId = null;
         document.getElementById("pendingInvoiceBox").style.display = "none";
         state = data.user;
-        if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
         render();
         tg.showAlert("Оплата подтверждена! Улучшение активировано.");
       } else {
@@ -1001,12 +688,8 @@ HTML_PAGE = """<!DOCTYPE html>
     document.getElementById("withdrawBtn").addEventListener("click", async () => {
       const amount = parseFloat(document.getElementById("withdrawAmount").value);
       const dest = document.getElementById("withdrawDest").value.trim();
-      if (isNaN(amount) || amount < 50) {
-        return tg.showAlert("Минимальная сумма вывода — 50 GRAM");
-      }
-      if (!dest) {
-        return tg.showAlert("Укажите кошелёк или @username");
-      }
+      if (isNaN(amount) || amount < 50) return tg.showAlert("Минимальная сумма вывода — 50 GRAM");
+      if (!dest) return tg.showAlert("Укажите кошелёк или @username");
 
       const res = await fetch(`${API_URL}/api/withdraw`, {
         method: "POST",
@@ -1019,7 +702,6 @@ HTML_PAGE = """<!DOCTYPE html>
       state = data.user;
       document.getElementById("withdrawAmount").value = "";
       document.getElementById("withdrawDest").value = "";
-      if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
       render();
       tg.showAlert(`Заявка #${data.withdrawal_id} на вывод ${amount} GRAM создана!`);
     });
@@ -1037,11 +719,22 @@ def serve_index():
     return HTML_PAGE
 
 
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
 @app.get("/api/meta")
 async def api_meta():
-    me = await bot.get_me()
+    username = "bigstok_bot"
+    try:
+        me = await bot.get_me()
+        if me.username:
+            username = me.username
+    except Exception:
+        pass
     return {
-        "bot_username": me.username or "bigstok_bot",
+        "bot_username": username,
         "min_withdraw_gram": MIN_WITHDRAW_GRAM,
         "required_referrals": REQUIRED_REFERRALS,
     }
@@ -1098,10 +791,7 @@ def api_withdraw(payload: WithdrawPayload):
             detail=f"Нужно пригласить минимум {REQUIRED_REFERRALS} друзей (сейчас: {refs})",
         )
     if amount < MIN_WITHDRAW_GRAM:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Минимальная сумма вывода — {MIN_WITHDRAW_GRAM} GRAM",
-        )
+        raise HTTPException(status_code=400, detail=f"Минимальная сумма вывода — {MIN_WITHDRAW_GRAM} GRAM")
     if bal < amount:
         raise HTTPException(status_code=400, detail="Недостаточно GRAM на балансе")
     if len(dest) < 3:
@@ -1116,12 +806,7 @@ def api_withdraw(payload: WithdrawPayload):
     )
     withdrawal_id = cur.lastrowid
     conn.commit()
-
-    return {
-        "ok": True,
-        "withdrawal_id": withdrawal_id,
-        "user": get_user_dict(uid),
-    }
+    return {"ok": True, "withdrawal_id": withdrawal_id, "user": get_user_dict(uid)}
 
 
 @app.post("/api/create-usdt-invoice")
@@ -1167,10 +852,7 @@ async def api_check_usdt_invoice(payload: CheckInvoicePayload):
     uid, uname = extract_user_id(data)
     sync_user(uid, uname)
 
-    cur.execute(
-        "SELECT user_id, fulfilled FROM invoices WHERE invoice_id = ?",
-        (str(payload.invoice_id),),
-    )
+    cur.execute("SELECT user_id, fulfilled FROM invoices WHERE invoice_id = ?", (str(payload.invoice_id),))
     row = cur.fetchone()
     if not row or int(row[0]) != uid:
         raise HTTPException(status_code=404, detail="Счёт не найден")
@@ -1226,12 +908,18 @@ async def cmd_start(message: Message):
         if ref_raw.isdigit():
             register_referral(uid, uname, int(ref_raw))
 
-    me = await bot.get_me()
-    ref_link = f"https://t.me/{me.username}?start=ref_{uid}"
+    bot_uname = "bigstok_bot"
+    try:
+        me = await bot.get_me()
+        if me.username:
+            bot_uname = me.username
+    except Exception:
+        pass
+
+    ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}"
+    app_url = WEBAPP_URL if WEBAPP_URL.startswith("https://") else "https://example.com"
     kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="⛏ Открыть Gram Miner", web_app=WebAppInfo(url=WEBAPP_URL))]
-        ]
+        inline_keyboard=[[InlineKeyboardButton(text="⛏ Открыть Gram Miner", web_app=WebAppInfo(url=app_url))]]
     )
     await message.answer(
         f"Добро пожаловать в <b>Gram Miner</b>!\n"
@@ -1244,15 +932,20 @@ async def cmd_start(message: Message):
     )
 
 
-async def start_services():
-    port = int(os.getenv("PORT", 8000))
-    config = uvicorn.Config(app, host="0.0.0.0", port=port, log_level="info")
-    server = uvicorn.Server(config)
-    await asyncio.gather(
-        dp.start_polling(bot),
-        server.serve(),
-    )
+async def bot_loop():
+    while True:
+        try:
+            await dp.start_polling(bot)
+        except Exception as e:
+            print(f"Bot polling error: {e}")
+            await asyncio.sleep(5)
+
+
+@app.on_event("startup")
+async def on_startup():
+    asyncio.create_task(bot_loop())
 
 
 if __name__ == "__main__":
-    asyncio.run(start_services())
+    port = int(os.getenv("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port, log_level="info")
