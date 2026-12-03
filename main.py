@@ -23,9 +23,17 @@ from pydantic import BaseModel
 import httpx
 import uvicorn
 
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+except ImportError:
+    psycopg2 = None
+    RealDictCursor = None
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9248008736:AAH4CG2wd7-GvQIJWgdknT-yWcN0fOGPyNE")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 WEBAPP_URL = os.getenv("RENDER_EXTERNAL_URL", "https://example.com")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "")
 CRYPTO_TESTNET = os.getenv("CRYPTO_TESTNET", "true").lower() == "true"
@@ -35,7 +43,6 @@ CRYPTO_API_BASE = (
     else "https://pay.crypt.bot/api"
 )
 
-# Сниженная добыча (особенно автомайнинг) и медленное восстановление энергии
 BASE_TAP_POWER = 0.00000005
 BASE_AUTO_PER_SEC = 0.00000001
 MAX_ENERGY_BASE = 1000
@@ -174,52 +181,159 @@ QUESTS = [
     },
 ]
 
-conn = sqlite3.connect("miner_v6.db", check_same_thread=False)
-cur = conn.cursor()
-cur.execute("""
-CREATE TABLE IF NOT EXISTS users (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT,
-    balance REAL DEFAULT 0.0,
-    energy REAL DEFAULT 1000.0,
-    max_energy INTEGER DEFAULT 1000,
-    tap_power REAL DEFAULT 0.00000005,
-    auto_per_sec REAL DEFAULT 0.00000001,
-    total_taps INTEGER DEFAULT 0,
-    referrals_count INTEGER DEFAULT 0,
-    referred_by INTEGER,
-    withdraw_unlocked INTEGER DEFAULT 0,
-    levels_json TEXT DEFAULT '{}',
-    upgrades_json TEXT DEFAULT '{}',
-    claimed_quests_json TEXT DEFAULT '[]',
-    created_at REAL,
-    last_update REAL
-)
-""")
-cur.execute("""
-CREATE TABLE IF NOT EXISTS invoices (
-    invoice_id TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    item_id TEXT NOT NULL,
-    label TEXT DEFAULT '',
-    amount_usdt REAL NOT NULL,
-    status TEXT DEFAULT 'active',
-    fulfilled INTEGER DEFAULT 0,
-    created_at REAL
-)
-""")
-cur.execute("""
-CREATE TABLE IF NOT EXISTS withdrawals (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    amount_gram REAL NOT NULL,
-    destination TEXT NOT NULL,
-    status TEXT DEFAULT 'pending',
-    created_at REAL
-)
-""")
-conn.commit()
+USE_PG = bool(DATABASE_URL)
+
+
+class DBAdapter:
+    def __init__(self):
+        if USE_PG:
+            if psycopg2 is None:
+                raise RuntimeError("Установите psycopg2-binary в requirements.txt для работы с PostgreSQL")
+            self.conn = psycopg2.connect(DATABASE_URL, sslmode="require")
+            self.conn.autocommit = True
+        else:
+            self.conn = sqlite3.connect("miner_v6.db", check_same_thread=False)
+
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if USE_PG else query
+
+    def _ensure_conn(self):
+        if not USE_PG:
+            return
+        try:
+            with self.conn.cursor() as c:
+                c.execute("SELECT 1")
+        except Exception:
+            self.conn = psycopg2.connect(DATABASE_URL, sslmode="require")
+            self.conn.autocommit = True
+
+    def execute(self, query: str, params: tuple = ()):
+        self._ensure_conn()
+        sql = self._sql(query)
+        if USE_PG:
+            with self.conn.cursor() as c:
+                c.execute(sql, params)
+                return None
+        cur = self.conn.cursor()
+        cur.execute(sql, params)
+        self.conn.commit()
+        return cur
+
+    def fetchone(self, query: str, params: tuple = ()):
+        self._ensure_conn()
+        sql = self._sql(query)
+        if USE_PG:
+            with self.conn.cursor() as c:
+                c.execute(sql, params)
+                return c.fetchone()
+        cur = self.conn.cursor()
+        cur.execute(sql, params)
+        return cur.fetchone()
+
+    def fetchall(self, query: str, params: tuple = ()):
+        self._ensure_conn()
+        sql = self._sql(query)
+        if USE_PG:
+            with self.conn.cursor() as c:
+                c.execute(sql, params)
+                return c.fetchall()
+        cur = self.conn.cursor()
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+    def insert_withdrawal(self, user_id: int, amount_gram: float, destination: str, created_at: float) -> int:
+        self._ensure_conn()
+        if USE_PG:
+            with self.conn.cursor() as c:
+                c.execute(
+                    """INSERT INTO withdrawals (user_id, amount_gram, destination, status, created_at)
+                       VALUES (%s, %s, %s, 'pending', %s) RETURNING id""",
+                    (user_id, amount_gram, destination, created_at),
+                )
+                return int(c.fetchone()[0])
+        cur = self.conn.cursor()
+        cur.execute(
+            """INSERT INTO withdrawals (user_id, amount_gram, destination, status, created_at)
+               VALUES (?, ?, ?, 'pending', ?)""",
+            (user_id, amount_gram, destination, created_at),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def upsert_invoice(self, invoice_id: str, user_id: int, kind: str, item_id: str, label: str, amount_usdt: float, status: str, created_at: float):
+        self._ensure_conn()
+        if USE_PG:
+            with self.conn.cursor() as c:
+                c.execute(
+                    """INSERT INTO invoices (invoice_id, user_id, kind, item_id, label, amount_usdt, status, fulfilled, created_at)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, 0, %s)
+                       ON CONFLICT (invoice_id) DO UPDATE SET
+                         user_id = EXCLUDED.user_id,
+                         kind = EXCLUDED.kind,
+                         item_id = EXCLUDED.item_id,
+                         label = EXCLUDED.label,
+                         amount_usdt = EXCLUDED.amount_usdt,
+                         status = EXCLUDED.status,
+                         created_at = EXCLUDED.created_at""",
+                    (invoice_id, user_id, kind, item_id, label, amount_usdt, status, created_at),
+                )
+            return
+        self.execute(
+            """INSERT OR REPLACE INTO invoices (invoice_id, user_id, kind, item_id, label, amount_usdt, status, fulfilled, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+            (invoice_id, user_id, kind, item_id, label, amount_usdt, status, created_at),
+        )
+
+    def init_schema(self):
+        id_col = "SERIAL PRIMARY KEY" if USE_PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        big_int = "BIGINT" if USE_PG else "INTEGER"
+        self.execute(f"""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id {big_int} PRIMARY KEY,
+            username TEXT,
+            balance DOUBLE PRECISION DEFAULT 0.0,
+            energy DOUBLE PRECISION DEFAULT 1000.0,
+            max_energy INTEGER DEFAULT 1000,
+            tap_power DOUBLE PRECISION DEFAULT 0.00000005,
+            auto_per_sec DOUBLE PRECISION DEFAULT 0.00000001,
+            total_taps {big_int} DEFAULT 0,
+            referrals_count INTEGER DEFAULT 0,
+            referred_by {big_int},
+            withdraw_unlocked INTEGER DEFAULT 0,
+            levels_json TEXT DEFAULT '{{}}',
+            upgrades_json TEXT DEFAULT '{{}}',
+            claimed_quests_json TEXT DEFAULT '[]',
+            created_at DOUBLE PRECISION,
+            last_update DOUBLE PRECISION
+        )
+        """)
+        self.execute(f"""
+        CREATE TABLE IF NOT EXISTS invoices (
+            invoice_id TEXT PRIMARY KEY,
+            user_id {big_int} NOT NULL,
+            kind TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            label TEXT DEFAULT '',
+            amount_usdt DOUBLE PRECISION NOT NULL,
+            status TEXT DEFAULT 'active',
+            fulfilled INTEGER DEFAULT 0,
+            created_at DOUBLE PRECISION
+        )
+        """)
+        self.execute(f"""
+        CREATE TABLE IF NOT EXISTS withdrawals (
+            id {id_col},
+            user_id {big_int} NOT NULL,
+            amount_gram DOUBLE PRECISION NOT NULL,
+            destination TEXT NOT NULL,
+            status TEXT DEFAULT 'pending',
+            created_at DOUBLE PRECISION
+        )
+        """)
+
+
+db = DBAdapter()
+db.init_schema()
 
 
 def calc_cost(up: dict, current_level: int) -> float:
@@ -246,12 +360,11 @@ def is_quest_completed(quest: dict, user_row: tuple) -> bool:
 
 
 def get_user_history(user_id: int) -> dict:
-    cur.execute(
+    inv_rows = db.fetchall(
         """SELECT invoice_id, kind, item_id, label, amount_usdt, status, created_at
            FROM invoices WHERE user_id = ? ORDER BY created_at DESC LIMIT 25""",
         (user_id,),
     )
-    inv_rows = cur.fetchall()
     deposits = []
     total_paid_usdt = 0.0
     for r in inv_rows:
@@ -270,12 +383,11 @@ def get_user_history(user_id: int) -> dict:
             }
         )
 
-    cur.execute(
+    wd_rows = db.fetchall(
         """SELECT id, amount_gram, destination, status, created_at
            FROM withdrawals WHERE user_id = ? ORDER BY id DESC LIMIT 25""",
         (user_id,),
     )
-    wd_rows = cur.fetchall()
     withdrawals = [
         {
             "id": int(r[0]),
@@ -295,18 +407,16 @@ def get_user_history(user_id: int) -> dict:
 
 
 def get_global_stats(current_user_id: int) -> dict:
-    cur.execute(
+    agg = db.fetchone(
         """SELECT COUNT(*), COALESCE(SUM(balance), 0.0),
                   COALESCE(SUM(total_taps), 0), COALESCE(SUM(auto_per_sec), 0.0)
            FROM users"""
-    )
-    agg = cur.fetchone() or (0, 0.0, 0, 0.0)
+    ) or (0, 0.0, 0, 0.0)
 
-    cur.execute(
+    top_rows = db.fetchall(
         """SELECT user_id, username, balance, total_taps
            FROM users ORDER BY balance DESC LIMIT 15"""
     )
-    top_rows = cur.fetchall()
     leaderboard = []
     for idx, r in enumerate(top_rows, start=1):
         uid = int(r[0])
@@ -333,8 +443,7 @@ def get_global_stats(current_user_id: int) -> dict:
 
 
 def get_user_dict(user_id: int):
-    cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
-    r = cur.fetchone()
+    r = db.fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
     if not r:
         return None
     levels = json.loads(r[11] or "{}")
@@ -398,15 +507,15 @@ def get_user_dict(user_id: int):
         "deposits": history["deposits"],
         "withdrawals": history["withdrawals"],
         "global_stats": global_stats,
+        "storage_backend": "PostgreSQL" if USE_PG else "SQLite",
     }
 
 
 def sync_user(user_id: int, username: str = ""):
     now = time.time()
-    cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
-    row = cur.fetchone()
+    row = db.fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
     if not row:
-        cur.execute(
+        db.execute(
             """INSERT INTO users (
                    user_id, username, balance, energy, max_energy,
                    tap_power, auto_per_sec, total_taps, referrals_count,
@@ -424,7 +533,6 @@ def sync_user(user_id: int, username: str = ""):
                 now,
             ),
         )
-        conn.commit()
         return get_user_dict(user_id)
 
     balance = float(row[2])
@@ -437,13 +545,12 @@ def sync_user(user_id: int, username: str = ""):
     new_energy = min(float(max_energy), energy + elapsed * ENERGY_REGEN_PER_SEC)
     new_balance = round(balance + elapsed * auto_per_sec, 10)
 
-    cur.execute(
+    db.execute(
         """UPDATE users
            SET balance = ?, energy = ?, last_update = ?, username = COALESCE(NULLIF(?, ''), username)
            WHERE user_id = ?""",
         (new_balance, new_energy, now, username, user_id),
     )
-    conn.commit()
     return get_user_dict(user_id)
 
 
@@ -451,29 +558,25 @@ def register_referral(new_user_id: int, new_username: str, referrer_id: int):
     if referrer_id == new_user_id:
         return
     sync_user(new_user_id, new_username)
-    cur.execute("SELECT referred_by FROM users WHERE user_id = ?", (new_user_id,))
-    row = cur.fetchone()
+    row = db.fetchone("SELECT referred_by FROM users WHERE user_id = ?", (new_user_id,))
     if not row or row[0] is not None:
         return
 
-    cur.execute("SELECT user_id FROM users WHERE user_id = ?", (referrer_id,))
-    if not cur.fetchone():
+    if not db.fetchone("SELECT user_id FROM users WHERE user_id = ?", (referrer_id,)):
         return
 
-    cur.execute("UPDATE users SET referred_by = ? WHERE user_id = ?", (referrer_id, new_user_id))
-    cur.execute(
+    db.execute("UPDATE users SET referred_by = ? WHERE user_id = ?", (referrer_id, new_user_id))
+    db.execute(
         "UPDATE users SET referrals_count = COALESCE(referrals_count, 0) + 1 WHERE user_id = ?",
         (referrer_id,),
     )
-    conn.commit()
 
 
 def apply_paid_invoice(invoice_id: str) -> bool:
-    cur.execute(
+    inv = db.fetchone(
         "SELECT user_id, kind, item_id, fulfilled FROM invoices WHERE invoice_id = ?",
         (str(invoice_id),),
     )
-    inv = cur.fetchone()
     if not inv:
         return False
     user_id, kind, item_id, fulfilled = int(inv[0]), str(inv[1]), str(inv[2]), int(inv[3])
@@ -486,11 +589,10 @@ def apply_paid_invoice(invoice_id: str) -> bool:
         up = USDT_SERVERS.get(item_id)
         if not up:
             return False
-        cur.execute(
+        u_row = db.fetchone(
             "SELECT tap_power, auto_per_sec, max_energy, upgrades_json FROM users WHERE user_id = ?",
             (user_id,),
         )
-        u_row = cur.fetchone()
         if not u_row:
             return False
 
@@ -500,20 +602,19 @@ def apply_paid_invoice(invoice_id: str) -> bool:
         upgrades_map = json.loads(u_row[3] or "{}")
         upgrades_map[item_id] = int(upgrades_map.get(item_id, 0)) + 1
 
-        cur.execute(
+        db.execute(
             """UPDATE users
                SET tap_power = ?, auto_per_sec = ?, max_energy = ?, energy = ?, upgrades_json = ?
                WHERE user_id = ?""",
             (new_power, new_auto, new_max_energy, float(new_max_energy), json.dumps(upgrades_map), user_id),
         )
     elif kind == "withdraw_unlock":
-        cur.execute("UPDATE users SET withdraw_unlocked = 1 WHERE user_id = ?", (user_id,))
+        db.execute("UPDATE users SET withdraw_unlocked = 1 WHERE user_id = ?", (user_id,))
 
-    cur.execute(
+    db.execute(
         "UPDATE invoices SET status = 'paid', fulfilled = 1 WHERE invoice_id = ?",
         (str(invoice_id),),
     )
-    conn.commit()
     return True
 
 
@@ -952,6 +1053,7 @@ HTML_PAGE = """<!DOCTYPE html>
       total_paid_usdt: 0,
       deposits: [],
       withdrawals: [],
+      storage_backend: "",
       global_stats: {
         total_users: 0,
         total_balance_gram: 0,
@@ -1095,8 +1197,9 @@ HTML_PAGE = """<!DOCTYPE html>
       const uid = state.user_id || "—";
       const uname = state.username ? `@${state.username}` : "без @username";
       const unlocked = Boolean(state.withdraw_unlocked);
+      const storeLabel = state.storage_backend ? ` • База: ${state.storage_backend}` : "";
       document.getElementById("profileIdLine").innerHTML =
-        `ID: <span class="mono">${uid}</span> (${uname}) • Вывод: <span class="${unlocked ? "ok" : "warn"}">${unlocked ? "разблокирован" : "нужен 1 USDT"}</span>`;
+        `ID: <span class="mono">${uid}</span> (${uname}) • Вывод: <span class="${unlocked ? "ok" : "warn"}">${unlocked ? "разблокирован" : "нужен 1 USDT"}</span>${storeLabel}`;
 
       document.getElementById("stTaps").textContent = String(state.total_taps || 0);
       document.getElementById("stPaidUsdt").textContent = `${Number(state.total_paid_usdt || 0).toFixed(2)} USDT`;
@@ -1212,7 +1315,7 @@ HTML_PAGE = """<!DOCTYPE html>
             state = srv;
             render();
           }
-          document.getElementById("saveStatus").textContent = "Аккаунт сохранён в базе";
+          document.getElementById("saveStatus").textContent = `Сохранено (${srv.storage_backend || "DB"})`;
         }
       } catch (e) {
         document.getElementById("saveStatus").textContent = "Оффлайн-режим (синхронизируем...)";
@@ -1404,7 +1507,7 @@ def serve_index():
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "storage": "PostgreSQL" if USE_PG else "SQLite"}
 
 
 @app.get("/api/meta")
@@ -1448,13 +1551,12 @@ def api_mine(payload: TapPayload):
     new_balance = round(float(user["balance"]) + earned, 10)
     new_total_taps = int(user["total_taps"]) + available_taps
 
-    cur.execute(
+    db.execute(
         """UPDATE users
            SET balance = ?, energy = ?, total_taps = ?, last_update = ?
            WHERE user_id = ?""",
         (new_balance, new_energy, new_total_taps, time.time(), uid),
     )
-    conn.commit()
     return get_user_dict(uid)
 
 
@@ -1482,13 +1584,12 @@ def api_buy_gram_upgrade(payload: GramUpgradePayload):
     new_max_e = int(user["max_energy"]) + int(up["add_energy"])
     levels[up["id"]] = cur_lvl + 1
 
-    cur.execute(
+    db.execute(
         """UPDATE users
            SET balance = ?, tap_power = ?, auto_per_sec = ?, max_energy = ?, energy = ?, levels_json = ?
            WHERE user_id = ?""",
         (new_bal, new_power, new_auto, new_max_e, float(new_max_e), json.dumps(levels), uid),
     )
-    conn.commit()
     return get_user_dict(uid)
 
 
@@ -1502,8 +1603,7 @@ def api_claim_quest(payload: ClaimQuestPayload):
     uid, uname = extract_user_id(data)
     sync_user(uid, uname)
 
-    cur.execute("SELECT * FROM users WHERE user_id = ?", (uid,))
-    row = cur.fetchone()
+    row = db.fetchone("SELECT * FROM users WHERE user_id = ?", (uid,))
     if not row:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
 
@@ -1518,11 +1618,10 @@ def api_claim_quest(payload: ClaimQuestPayload):
     new_bal = round(float(row[2]) + reward, 10)
     claimed.append(quest["id"])
 
-    cur.execute(
+    db.execute(
         "UPDATE users SET balance = ?, claimed_quests_json = ? WHERE user_id = ?",
         (new_bal, json.dumps(claimed), uid),
     )
-    conn.commit()
     return {"ok": True, "reward": reward, "user": get_user_dict(uid)}
 
 
@@ -1556,14 +1655,8 @@ async def api_withdraw(payload: WithdrawPayload):
         raise HTTPException(status_code=400, detail="Укажите корректный адрес или @username")
 
     new_balance = round(bal - amount, 10)
-    cur.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_balance, uid))
-    cur.execute(
-        """INSERT INTO withdrawals (user_id, amount_gram, destination, status, created_at)
-           VALUES (?, ?, ?, 'pending', ?)""",
-        (uid, amount, dest, time.time()),
-    )
-    wid = cur.lastrowid
-    conn.commit()
+    db.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_balance, uid))
+    wid = db.insert_withdrawal(uid, amount, dest, time.time())
 
     if ADMIN_ID:
         kb = InlineKeyboardMarkup(
@@ -1612,12 +1705,16 @@ async def api_create_server_invoice(payload: CreateServerInvoicePayload):
         },
     )
     invoice_id = str(inv["invoice_id"])
-    cur.execute(
-        """INSERT OR REPLACE INTO invoices (invoice_id, user_id, kind, item_id, label, amount_usdt, status, fulfilled, created_at)
-           VALUES (?, ?, 'server_upgrade', ?, ?, ?, ?, 0, ?)""",
-        (invoice_id, uid, up["id"], f"Сервер: {up['title']}", amount, inv.get("status", "active"), time.time()),
+    db.upsert_invoice(
+        invoice_id,
+        uid,
+        "server_upgrade",
+        up["id"],
+        f"Сервер: {up['title']}",
+        amount,
+        inv.get("status", "active"),
+        time.time(),
     )
-    conn.commit()
 
     return {
         "invoice_id": invoice_id,
@@ -1644,12 +1741,16 @@ async def api_create_unlock_invoice(payload: AuthPayload):
         },
     )
     invoice_id = str(inv["invoice_id"])
-    cur.execute(
-        """INSERT OR REPLACE INTO invoices (invoice_id, user_id, kind, item_id, label, amount_usdt, status, fulfilled, created_at)
-           VALUES (?, ?, 'withdraw_unlock', 'unlock_1usdt', 'Взнос на вывод (1 USDT)', ?, ?, 0, ?)""",
-        (invoice_id, uid, WITHDRAW_ENTRY_USDT, inv.get("status", "active"), time.time()),
+    db.upsert_invoice(
+        invoice_id,
+        uid,
+        "withdraw_unlock",
+        "unlock_1usdt",
+        "Взнос на вывод (1 USDT)",
+        WITHDRAW_ENTRY_USDT,
+        inv.get("status", "active"),
+        time.time(),
     )
-    conn.commit()
 
     return {
         "invoice_id": invoice_id,
@@ -1666,8 +1767,7 @@ async def api_check_invoice(payload: CheckInvoicePayload):
     uid, uname = extract_user_id(data)
     sync_user(uid, uname)
 
-    cur.execute("SELECT user_id, fulfilled FROM invoices WHERE invoice_id = ?", (str(payload.invoice_id),))
-    row = cur.fetchone()
+    row = db.fetchone("SELECT user_id, fulfilled FROM invoices WHERE invoice_id = ?", (str(payload.invoice_id),))
     if not row or int(row[0]) != uid:
         raise HTTPException(status_code=404, detail="Счёт не найден")
 
@@ -1684,8 +1784,7 @@ async def api_check_invoice(payload: CheckInvoicePayload):
         apply_paid_invoice(str(payload.invoice_id))
         return {"paid": True, "status": "paid", "user": get_user_dict(uid)}
 
-    cur.execute("UPDATE invoices SET status = ? WHERE invoice_id = ?", (str(status), str(payload.invoice_id)))
-    conn.commit()
+    db.execute("UPDATE invoices SET status = ? WHERE invoice_id = ?", (str(status), str(payload.invoice_id)))
     return {"paid": False, "status": status}
 
 
@@ -1757,8 +1856,7 @@ async def cb_withdraw_decision(call: CallbackQuery):
 
     action, wid_str = call.data.split(":", 1)
     wid = int(wid_str)
-    cur.execute("SELECT user_id, amount_gram, status FROM withdrawals WHERE id = ?", (wid,))
-    row = cur.fetchone()
+    row = db.fetchone("SELECT user_id, amount_gram, status FROM withdrawals WHERE id = ?", (wid,))
     if not row:
         await call.answer("Заявка не найдена", show_alert=True)
         return
@@ -1769,8 +1867,7 @@ async def cb_withdraw_decision(call: CallbackQuery):
         return
 
     if action == "wd_ok":
-        cur.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (wid,))
-        conn.commit()
+        db.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (wid,))
         try:
             await bot.send_message(uid, f"✅ Ваша заявка на вывод <b>{amt:.8f} GRAM</b> одобрена!", parse_mode="HTML")
         except Exception:
@@ -1778,9 +1875,8 @@ async def cb_withdraw_decision(call: CallbackQuery):
         await call.message.edit_text((call.message.text or "") + "\n\n✅ <b>ОДОБРЕНО</b>", parse_mode="HTML")
         await call.answer("Одобрено")
     else:
-        cur.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", (wid,))
-        cur.execute("UPDATE users SET balance = ROUND(balance + ?, 10) WHERE user_id = ?", (amt, uid))
-        conn.commit()
+        db.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", (wid,))
+        db.execute("UPDATE users SET balance = ROUND((balance + ?)::numeric, 10)::double precision WHERE user_id = ?", (amt, uid)) if USE_PG else db.execute("UPDATE users SET balance = ROUND(balance + ?, 10) WHERE user_id = ?", (amt, uid))
         try:
             await bot.send_message(
                 uid,
