@@ -1,3 +1,104 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import random
+import sqlite3
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl
+
+import httpx
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    WebAppInfo,
+)
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+try:
+    import psycopg2
+except Exception:
+    psycopg2 = None
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("gram_miner")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+SQLITE_PATH = os.getenv("SQLITE_PATH", "gram_miner.db").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://miner-g6xq.onrender.com").strip()
+
+CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
+CRYPTO_API_BASE = os.getenv("CRYPTO_API_BASE", "https://pay.crypt.bot/api").strip().rstrip("/")
+GRAM_PAY_ASSET = os.getenv("GRAM_PAY_ASSET", "USDT").strip().upper()
+PAYOUT_ASSET = os.getenv("PAYOUT_ASSET", "USDT").strip().upper()
+GRAM_TO_PAY_ASSET_RATE = float(os.getenv("GRAM_TO_PAY_ASSET_RATE", "1.0") or "1.0")
+GRAM_TO_PAYOUT_RATE = float(os.getenv("GRAM_TO_PAYOUT_RATE", "0.0") or "0.0")
+GRAM_TO_TON_RATE = float(os.getenv("GRAM_TO_TON_RATE", "0.0") or "0.0")
+
+TON_SENDER_MNEMONIC = os.getenv("TON_SENDER_MNEMONIC", "").strip()
+TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
+TONAPI_BASE = os.getenv("TONAPI_BASE", "https://tonapi.io").strip().rstrip("/")
+
+MIN_WITHDRAW_GRAM = float(os.getenv("MIN_WITHDRAW_GRAM", "50.0") or "50.0")
+REQUIRED_REFERRALS = int(os.getenv("REQUIRED_REFERRALS", "15") or "15")
+WITHDRAW_ENTRY_USDT = float(os.getenv("WITHDRAW_ENTRY_USDT", "1.0") or "1.0")
+
+MAX_ENERGY_BASE = 1000
+BASE_TAP_POWER = 0.00000005
+BASE_AUTO_PER_SEC = 0.00000001
+ENERGY_REGEN_PER_SEC = 1.0
+OFFLINE_CAP_SECONDS = 8 * 3600
+
+REFILL_COOLDOWN_SEC = 300
+TURBO_COOLDOWN_SEC = 600
+TURBO_DURATION_SEC = 20
+TURBO_MULT = 3.0
+
+MAX_TAPS_PER_REQUEST = 25
+MIN_MINE_INTERVAL_SEC = 0.15
+MAX_BURST_WINDOW_SEC = 5.0
+MAX_TAPS_PER_SEC = 16.0
+
+HEAT_PER_TAP = 2.2
+HEAT_COOL_PER_SEC = 3.5
+HEAT_COOL_COST_ENERGY = 60.0
+HEAT_OVERHEAT_PENALTY_ENERGY = 80.0
+
+SURGE_SPAWN_INTERVAL_SEC = 90
+SURGE_DURATION_SEC = 25
+SURGE_REWARD_GRAM = 0.000025
+
+GROUP_QUEST_TAPS_TARGET = 10000
+GROUP_QUEST_REWARD_GRAM = 0.0005
+GROUP_TRANSFER_FEE_RATE = 0.05
+
+RATE_REFRESH_INTERVAL_SEC = 60
+
+_live_rates_cache = {
+    "usdt_usd": 0.9988,
+    "gram_usdt": GRAM_TO_PAY_ASSET_RATE,
+    "updated_at": 0.0,
+}
+
 _PENALTY_ENERGY = 120.0
 
 BOSS_MIN_CONTRIBUTION = 25
@@ -3947,4 +4048,3 @@ async def cb_withdraw_decision(call: CallbackQuery):
             pass
         await call.message.edit_text((call.message.text or "") + "\n\n❌ <b>ОТКЛОНЕНО</b>", parse_mode="HTML")
         await call.answer("Отклонено")
-    
