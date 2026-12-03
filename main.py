@@ -53,6 +53,11 @@ TURBO_DURATION_SEC = 20
 TURBO_COOLDOWN_SEC = 120
 TURBO_MULT = 3.0
 
+MAX_TAPS_PER_REQUEST = 15
+MAX_TAPS_PER_SEC = 14.0
+MIN_MINE_INTERVAL_SEC = 0.45
+MAX_BURST_WINDOW_SEC = 2.0
+
 GROUP_TRANSFER_FEE_RATE = 0.05
 GROUP_QUEST_TAPS_TARGET = 10000
 GROUP_QUEST_REWARD_GRAM = 0.0005
@@ -457,7 +462,8 @@ class DBAdapter:
             last_turbo_at {flt} DEFAULT 0.0,
             turbo_until {flt} DEFAULT 0.0,
             last_mine_at {flt} DEFAULT 0.0,
-            group_quest_claimed_week TEXT DEFAULT ''
+            group_quest_claimed_week TEXT DEFAULT '',
+            suspicious_hits {big_int} DEFAULT 0
         )
         """)
 
@@ -480,6 +486,7 @@ class DBAdapter:
             f"turbo_until {flt} DEFAULT 0.0",
             f"last_mine_at {flt} DEFAULT 0.0",
             "group_quest_claimed_week TEXT DEFAULT ''",
+            f"suspicious_hits {big_int} DEFAULT 0",
         ]:
             self._add_column_if_missing("users", col)
 
@@ -2019,6 +2026,7 @@ HTML_PAGE = """<!DOCTYPE html>
         if (tg.showAlert) tg.showAlert("Энергия закончилась — восстановление идёт по 1 ед./сек.");
         return;
       }
+      if (pendingTaps >= 12) return;
       if (tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
       const gain = currentTapPower();
       state.energy = Math.max(0, state.energy - 1);
@@ -2059,8 +2067,8 @@ HTML_PAGE = """<!DOCTYPE html>
     setInterval(async () => {
       if (!initData) return;
       if (pendingTaps > 0) {
-        const sendCount = Math.min(pendingTaps, 30);
-        pendingTaps -= sendCount;
+        const sendCount = Math.min(pendingTaps, 12);
+        pendingTaps = 0;
         try {
           const res = await fetch(`${API_URL}/api/mine`, {
             method: "POST",
@@ -2070,12 +2078,14 @@ HTML_PAGE = """<!DOCTYPE html>
           if (res.ok) {
             state = await res.json();
             render();
+          } else if (res.status === 429) {
+            await loadState();
           }
         } catch (e) {}
       } else {
         await loadState();
       }
-    }, 2000);
+    }, 1200);
 
     document.getElementById("claimVaultBtn").addEventListener("click", async () => {
       const res = await fetch(`${API_URL}/api/claim-vault`, {
@@ -2369,28 +2379,55 @@ def api_state(payload: AuthPayload):
 
 @app.post("/api/mine")
 def api_mine(payload: TapPayload):
-    if payload.taps < 1 or payload.taps > 30:
-        raise HTTPException(status_code=400, detail="Invalid taps count")
+    if payload.taps < 1 or payload.taps > MAX_TAPS_PER_REQUEST:
+        raise HTTPException(
+            status_code=400,
+            detail=f"За один запрос разрешено не более {MAX_TAPS_PER_REQUEST} кликов",
+        )
     data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
     uid, uname = extract_user_id(data)
     user = sync_user(uid, uname)
 
     now = time.time()
-    row = db.fetchone("SELECT last_mine_at, turbo_until FROM users WHERE user_id = ?", (uid,))
+    row = db.fetchone(
+        "SELECT last_mine_at, turbo_until, suspicious_hits FROM users WHERE user_id = ?",
+        (uid,),
+    )
     last_mine = float((row[0] if row else 0.0) or 0.0)
     turbo_until = float((row[1] if row else 0.0) or 0.0)
+    suspicious = int((row[2] if row else 0) or 0)
 
-    # Античит: проверяем интервал между пачками тапов и максимальный темп (~18 тапов/сек)
+    allowed_taps = payload.taps
     if last_mine > 0:
-        dt = now - last_mine
-        if dt < 0.35:
-            raise HTTPException(status_code=429, detail="Слишком частые запросы тапов")
-        max_allowed_in_dt = max(12, int(dt * 18) + 3)
-        if payload.taps > max_allowed_in_dt:
-            raise HTTPException(status_code=429, detail="Превышен допустимый темп кликов")
+        dt = max(0.0, now - last_mine)
+        if dt < MIN_MINE_INTERVAL_SEC:
+            db.execute(
+                "UPDATE users SET suspicious_hits = COALESCE(suspicious_hits, 0) + 1 WHERE user_id = ?",
+                (uid,),
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Слишком частые запросы кликов — сработал антикликер",
+            )
 
-    available_taps = min(payload.taps, int(user["energy"]))
+        effective_dt = min(dt, MAX_BURST_WINDOW_SEC)
+        max_allowed = max(2, int(effective_dt * MAX_TAPS_PER_SEC) + 2)
+        if payload.taps > max_allowed:
+            suspicious += 1
+            db.execute(
+                "UPDATE users SET suspicious_hits = ? WHERE user_id = ?",
+                (suspicious, uid),
+            )
+            if suspicious >= 5 and payload.taps > max_allowed * 2:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Обнаружен высокий темп автокликера (100+ кликов/сек заблокированы)",
+                )
+            allowed_taps = max_allowed
+
+    available_taps = min(int(allowed_taps), int(user["energy"]))
     if available_taps <= 0:
+        db.execute("UPDATE users SET last_mine_at = ? WHERE user_id = ?", (now, uid))
         return get_user_dict(uid)
 
     mult = TURBO_MULT if now < turbo_until else 1.0
@@ -3035,7 +3072,7 @@ async def cmd_user_info(message: Message):
         return
     target_id = int(parts[1].strip())
     r = db.fetchone(
-        "SELECT user_id, username, balance, total_taps, referrals_count, withdraw_unlocked, group_id FROM users WHERE user_id = ?",
+        "SELECT user_id, username, balance, total_taps, referrals_count, withdraw_unlocked, group_id, suspicious_hits FROM users WHERE user_id = ?",
         (target_id,),
     )
     if not r:
@@ -3045,7 +3082,8 @@ async def cmd_user_info(message: Message):
         f"👤 <b>Игрок #{r[0]}</b> (@{r[1] or '—'})\n"
         f"• Баланс: <b>{float(r[2] or 0.0):.8f} GRAM</b>\n"
         f"• Кликов: <b>{int(r[3] or 0)}</b> • Друзей: <b>{int(r[4] or 0)}</b>\n"
-        f"• Взнос 1 USDT: <b>{'да' if int(r[5] or 0) else 'нет'}</b> • Группа: <b>{r[6] or '—'}</b>",
+        f"• Взнос 1 USDT: <b>{'да' if int(r[5] or 0) else 'нет'}</b> • Группа: <b>{r[6] or '—'}</b>\n"
+        f"• Античит срабатываний: <b>{int(r[7] or 0)}</b>",
         parse_mode="HTML",
     )
 
