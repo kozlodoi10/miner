@@ -8,6 +8,7 @@ import sqlite3
 import time
 import urllib.parse
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher
 from aiogram.filters import Command, CommandStart
@@ -44,6 +45,16 @@ BASE_REWARD_PER_TAP = 0.00000001
 MAX_ENERGY_BASE = 1000
 ENERGY_REGEN_PER_SEC = 1.0
 OFFLINE_CAP_SECONDS = 28800
+
+REF_BONUS_SHARE = 0.10
+REF_WELCOME_GRAM = 0.00001
+
+TURBO_DURATION_SEC = 20.0
+TURBO_COOLDOWN_SEC = 120.0
+REFILL_MAX_CHARGES = 3
+REFILL_RESET_SEC = 3600.0
+DAILY_REWARD_BASE_GRAM = 0.00005
+DAILY_REWARD_STEP_GRAM = 0.00001
 
 HEAT_PER_TAP = 2.2
 HEAT_COOL_PER_SEC = 3.5
@@ -83,6 +94,11 @@ GRAM_UPGRADES = [
 
 def _is_admin(uid: int) -> bool:
     return bool(ADMIN_ID) and int(uid) == int(ADMIN_ID)
+
+
+def _utc_day_str(now_ts: float | None = None) -> str:
+    ts = time.time() if now_ts is None else now_ts
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
 def _adapt_query(sql: str, is_pg: bool) -> str:
@@ -229,10 +245,52 @@ class DBAdapter:
         )
         """)
 
+        self.execute(f"""
+        CREATE TABLE IF NOT EXISTS event_logs (
+            log_id {id_col},
+            user_id {big_int} NOT NULL,
+            icon TEXT DEFAULT '✨',
+            title TEXT NOT NULL,
+            delta_text TEXT DEFAULT '',
+            created_at {flt} NOT NULL
+        )
+        """)
+
 
 db = DBAdapter(pg_url=DATABASE_URL, sqlite_path=SQLITE_PATH)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+
+
+def log_user_event(user_id: int, icon: str, title: str, delta_text: str = "", now_ts: float | None = None):
+    ts = time.time() if now_ts is None else now_ts
+    try:
+        db.execute(
+            "INSERT INTO event_logs (user_id, icon, title, delta_text, created_at) VALUES (?, ?, ?, ?, ?)",
+            (int(user_id), icon, title, delta_text, ts),
+        )
+    except Exception:
+        pass
+
+
+def get_recent_events(user_id: int, limit: int = 8) -> list[dict]:
+    rows = db.fetchall(
+        "SELECT icon, title, delta_text, created_at FROM event_logs WHERE user_id = ? ORDER BY log_id DESC LIMIT ?",
+        (int(user_id), int(limit)),
+    )
+    out = []
+    for r in rows:
+        ts = float(r[3] or 0.0)
+        tm = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%H:%M") if ts > 0 else "--:--"
+        out.append(
+            {
+                "icon": str(r[0] or "✨"),
+                "title": str(r[1] or ""),
+                "delta": str(r[2] or ""),
+                "time": tm,
+            }
+        )
+    return out
 
 
 def verify_telegram_webapp_data(init_data: str, bot_token: str) -> dict:
@@ -417,6 +475,7 @@ def apply_boss_damage(user_id: int, taps_count: int, is_turbo: bool = False, now
         )
 
     if new_status == "defeated":
+        log_user_event(int(user_id), "🏆", f"Босс {boss[2]} повержен!", f"+{float(boss[5] or 0):.6f} GRAM", ts)
         flag_row = db.fetchone(
             "SELECT notified_defeated, round_num, boss_name, reward_gram, min_contrib FROM boss_raids WHERE raid_id = ?",
             (raid_id,),
@@ -500,7 +559,7 @@ def get_boss_payload(user_id: int, now_ts: float | None = None) -> dict:
     }
 
 
-def sync_user(user_id: int, username: str = "") -> tuple:
+def sync_user(user_id: int, username: str = "", referrer_id: int | None = None) -> tuple:
     now = time.time()
     row = db.fetchone(
         """SELECT user_id, username, balance, energy, max_energy, reward_per_tap, auto_per_sec,
@@ -513,6 +572,8 @@ def sync_user(user_id: int, username: str = "") -> tuple:
         (int(user_id),),
     )
     if not row:
+        valid_ref = int(referrer_id) if (referrer_id and int(referrer_id) != int(user_id)) else None
+        init_bal = REF_WELCOME_GRAM if valid_ref else 0.0
         db.execute(
             """INSERT INTO users (user_id, username, balance, energy, max_energy, reward_per_tap, auto_per_sec,
                                   total_taps, referrer_id, ref_count, ref_earned, purchased_upgrades,
@@ -520,10 +581,28 @@ def sync_user(user_id: int, username: str = "") -> tuple:
                                   last_daily_bonus_ts, turbo_until, refill_charges, refill_reset_ts,
                                   usdt_balance, usdt_deposited, usdt_withdrawn, group_id, group_role, vault_gram,
                                   last_anomaly_claimed, heat, last_heat_ts)
-               VALUES (?, ?, 0.0, ?, ?, ?, 0.0, 0, NULL, 0, 0.0, '[]', '', 0, '', 0, ?, 0.0, 0.0, 3, 0.0,
+               VALUES (?, ?, ?, ?, ?, ?, 0.0, 0, ?, 0, 0.0, '[]', '', 0, '', 0, ?, 0.0, 0.0, ?, ?,
                        0.0, 0.0, 0.0, NULL, '', 0.0, '', 0.0, ?)""",
-            (int(user_id), username, MAX_ENERGY_BASE, MAX_ENERGY_BASE, BASE_REWARD_PER_TAP, now, now),
+            (
+                int(user_id),
+                username,
+                init_bal,
+                MAX_ENERGY_BASE,
+                MAX_ENERGY_BASE,
+                BASE_REWARD_PER_TAP,
+                valid_ref,
+                now,
+                REFILL_MAX_CHARGES,
+                now + REFILL_RESET_SEC,
+                now,
+            ),
         )
+        if valid_ref:
+            ref_exists = db.fetchone("SELECT user_id FROM users WHERE user_id = ?", (valid_ref,))
+            if ref_exists:
+                db.execute("UPDATE users SET ref_count = COALESCE(ref_count, 0) + 1 WHERE user_id = ?", (valid_ref,))
+                log_user_event(valid_ref, "👥", "Новый реферал присоединился", f"ID {int(user_id)}", now)
+        log_user_event(int(user_id), "⛏️", "Регистрация в Gram Miner", f"+{init_bal:.6f} GRAM", now)
         row = db.fetchone(
             """SELECT user_id, username, balance, energy, max_energy, reward_per_tap, auto_per_sec,
                       total_taps, referrer_id, ref_count, ref_earned, purchased_upgrades,
@@ -550,14 +629,21 @@ def sync_user(user_id: int, username: str = "") -> tuple:
     vault_gain = round(capped_elapsed * auto_per_sec, 10)
     new_vault = round(float(row[26] or 0.0) + vault_gain, 10)
 
+    refill_charges = int(row[19] if row[19] is not None else REFILL_MAX_CHARGES)
+    refill_reset_ts = float(row[20] or 0.0)
+    if refill_reset_ts <= 0.0 or now >= refill_reset_ts:
+        refill_charges = REFILL_MAX_CHARGES
+        refill_reset_ts = now + REFILL_RESET_SEC
+
     cooled_heat, _ = compute_heat_state(float(row[28] or 0.0), float(row[29] or now), now)
     clean_uname = username if username else str(row[1] or "")
 
     db.execute(
         """UPDATE users
-           SET username = ?, energy = ?, last_update = ?, vault_gram = ?, heat = ?, last_heat_ts = ?
+           SET username = ?, energy = ?, last_update = ?, vault_gram = ?,
+               refill_charges = ?, refill_reset_ts = ?, heat = ?, last_heat_ts = ?
            WHERE user_id = ?""",
-        (clean_uname, new_energy, now, new_vault, cooled_heat, now, int(user_id)),
+        (clean_uname, new_energy, now, new_vault, refill_charges, refill_reset_ts, cooled_heat, now, int(user_id)),
     )
 
     return db.fetchone(
@@ -579,11 +665,30 @@ def get_user_dict(user_id: int) -> dict:
         purchased = json.loads(r[11] or "[]")
     except Exception:
         purchased = []
-    turbo_left = max(0.0, float(r[18] or 0.0) - now)
+    turbo_until = float(r[18] or 0.0)
+    turbo_left = max(0.0, turbo_until - now)
+    turbo_cd_left = max(0.0, (turbo_until + TURBO_COOLDOWN_SEC) - now) if turbo_left <= 0 else 0.0
     heat_val, heat_mult = compute_heat_state(float(r[28] or 0.0), float(r[29] or now), now)
 
     anom = get_anomaly_state(now)
     anom["claimed"] = str(r[27] or "") == anom["anomaly_id"]
+
+    today_str = _utc_day_str(now)
+    claimed_today = str(r[12] or "") == today_str
+    streak = int(r[13] or 0)
+    next_streak_preview = streak + 1 if not claimed_today else max(1, streak)
+    daily_reward_preview = round(DAILY_REWARD_BASE_GRAM + (next_streak_preview - 1) * DAILY_REWARD_STEP_GRAM, 8)
+
+    bot_username = ""
+    try:
+        bot_username = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
+    except Exception:
+        bot_username = ""
+    ref_link = (
+        f"https://t.me/{bot_username}?start={int(r[0])}"
+        if bot_username
+        else f"{WEBAPP_URL}?ref={int(r[0])}"
+    )
 
     return {
         "user_id": int(r[0]),
@@ -595,20 +700,33 @@ def get_user_dict(user_id: int) -> dict:
         "reward_per_tap": round(float(r[5] or BASE_REWARD_PER_TAP), 10),
         "auto_per_sec": round(float(r[6] or 0.0), 10),
         "total_taps": int(r[7] or 0),
+        "referrer_id": int(r[8]) if r[8] else None,
         "ref_count": int(r[9] or 0),
         "ref_earned": round(float(r[10] or 0.0), 10),
+        "ref_link": ref_link,
         "purchased_upgrades": purchased,
         "vault_gram": round(float(r[26] or 0.0), 10),
         "usdt_balance": round(float(r[21] or 0.0), 4),
+        "usdt_deposited": round(float(r[22] or 0.0), 4),
+        "usdt_withdrawn": round(float(r[23] or 0.0), 4),
+        "daily": {
+            "claimed_today": claimed_today,
+            "streak": streak,
+            "reward_gram": daily_reward_preview,
+        },
         "heat": heat_val,
         "heat_mult": heat_mult,
         "boosts": {
             "turbo_active_left": round(turbo_left, 1),
-            "refill_charges": int(r[19] if r[19] is not None else 3),
+            "turbo_cooldown_left": round(turbo_cd_left, 1),
+            "refill_charges": int(r[19] if r[19] is not None else REFILL_MAX_CHARGES),
+            "refill_max": REFILL_MAX_CHARGES,
+            "refill_reset_left": max(0, int(float(r[20] or 0.0) - now)),
         },
         "upgrades_catalog": GRAM_UPGRADES,
         "anomaly": anom,
         "boss": get_boss_payload(int(r[0]), now),
+        "events": get_recent_events(int(r[0]), 8),
     }
 
 
@@ -644,6 +762,7 @@ async def apply_admin_gram_change(target_row: tuple, amount_gram: float, mode: s
         status_msg = f"Начислено {sign}{amt:.8f} GRAM (итого {new_bal:.8f} GRAM)"
 
     db.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_bal, target_uid))
+    log_user_event(target_uid, "🛡️", "Корректировка баланса админом", f"{added_delta:+.8f} GRAM")
 
     if added_delta > 0:
         try:
@@ -670,6 +789,11 @@ class MinePayload(BaseModel):
     taps: int = 1
 
 
+class BoostPayload(BaseModel):
+    init_data: str
+    boost_type: str
+
+
 class BuyUpgradePayload(BaseModel):
     init_data: str
     upgrade_id: str
@@ -678,6 +802,13 @@ class BuyUpgradePayload(BaseModel):
 class ClaimAnomalyPayload(BaseModel):
     init_data: str
     anomaly_id: str = ""
+
+
+class UsdtActionPayload(BaseModel):
+    init_data: str
+    action: str
+    amount: float
+    address: str = ""
 
 
 class AdminGramPayload(BaseModel):
@@ -764,6 +895,9 @@ def api_mine(payload: MinePayload):
         (new_bal, new_energy, new_total_taps, now, round(next_heat, 2), now, uid),
     )
 
+    if overheated:
+        log_user_event(uid, "🔥", "Перегрев ядра! Сброс до 25%", f"-{int(penalty_energy)} ⚡", now)
+
     apply_boss_damage(uid, available_taps, is_turbo=is_turbo, now_ts=now)
 
     return {
@@ -772,6 +906,84 @@ def api_mine(payload: MinePayload):
         "overheated": overheated,
         "user": get_user_dict(uid),
     }
+
+
+@app.post("/api/boost")
+def api_boost(payload: BoostPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    r = sync_user(uid, uname)
+    now = time.time()
+    btype = (payload.boost_type or "").strip().lower()
+
+    if btype == "turbo":
+        turbo_until = float(r[18] or 0.0)
+        if now < turbo_until:
+            raise HTTPException(status_code=400, detail="Турбо уже активно")
+        cd_until = turbo_until + TURBO_COOLDOWN_SEC
+        if turbo_until > 0 and now < cd_until:
+            left = int(cd_until - now)
+            raise HTTPException(status_code=400, detail=f"Турбо на перезарядке ({left}с)")
+        new_turbo_until = round(now + TURBO_DURATION_SEC, 2)
+        db.execute("UPDATE users SET turbo_until = ? WHERE user_id = ?", (new_turbo_until, uid))
+        log_user_event(uid, "🚀", "Активирован буст Турбо (x2)", f"{int(TURBO_DURATION_SEC)}с", now)
+        return {"ok": True, "user": get_user_dict(uid)}
+
+    if btype == "refill":
+        charges = int(r[19] if r[19] is not None else REFILL_MAX_CHARGES)
+        max_e = float(r[4] or MAX_ENERGY_BASE)
+        if charges <= 0:
+            raise HTTPException(status_code=400, detail="Заряды пополнения энергии закончились")
+        if float(r[3] or 0.0) >= max_e - 1:
+            raise HTTPException(status_code=400, detail="Энергия уже почти полная")
+        new_charges = charges - 1
+        db.execute("UPDATE users SET energy = ?, refill_charges = ? WHERE user_id = ?", (max_e, new_charges, uid))
+        log_user_event(uid, "🔋", "Быстрое пополнение энергии", f"Осталось зарядов: {new_charges}", now)
+        return {"ok": True, "user": get_user_dict(uid)}
+
+    raise HTTPException(status_code=400, detail="Неизвестный тип буста")
+
+
+@app.post("/api/daily-claim")
+def api_daily_claim(payload: AuthPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    r = sync_user(uid, uname)
+    now = time.time()
+    today_str = _utc_day_str(now)
+    last_date = str(r[12] or "")
+    cur_streak = int(r[13] or 0)
+
+    if last_date == today_str:
+        raise HTTPException(status_code=400, detail="Ежедневный бонус уже получен сегодня")
+
+    yesterday_str = _utc_day_str(now - 86400.0)
+    next_streak = (cur_streak + 1) if last_date == yesterday_str else 1
+    reward = round(DAILY_REWARD_BASE_GRAM + (next_streak - 1) * DAILY_REWARD_STEP_GRAM, 8)
+    new_bal = round(float(r[2] or 0.0) + reward, 10)
+
+    db.execute(
+        "UPDATE users SET balance = ?, daily_claim_date = ?, daily_streak = ?, last_daily_bonus_ts = ? WHERE user_id = ?",
+        (new_bal, today_str, next_streak, now, uid),
+    )
+    log_user_event(uid, "🎁", f"Ежедневный бонус (день {next_streak})", f"+{reward:.6f} GRAM", now)
+    return {"ok": True, "reward_gram": reward, "streak": next_streak, "user": get_user_dict(uid)}
+
+
+@app.post("/api/claim-vault")
+def api_claim_vault(payload: AuthPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    r = sync_user(uid, uname)
+    now = time.time()
+    vault = float(r[26] or 0.0)
+    if vault <= 0.0:
+        raise HTTPException(status_code=400, detail="Хранилище пока пустое")
+
+    new_bal = round(float(r[2] or 0.0) + vault, 10)
+    db.execute("UPDATE users SET balance = ?, vault_gram = 0.0 WHERE user_id = ?", (new_bal, uid))
+    log_user_event(uid, "🏦", "Собран доход из хранилища", f"+{vault:.8f} GRAM", now)
+    return {"ok": True, "claimed_gram": vault, "user": get_user_dict(uid)}
 
 
 @app.post("/api/cool-core")
@@ -797,6 +1009,7 @@ def api_cool_core(payload: AuthPayload):
         "UPDATE users SET energy = ?, heat = 10.0, last_heat_ts = ? WHERE user_id = ?",
         (new_energy, now, uid),
     )
+    log_user_event(uid, "❄️", "Ручное охлаждение ядра", f"-{int(HEAT_COOL_COST_ENERGY)} ⚡", now)
     return {"ok": True, "user": get_user_dict(uid)}
 
 
@@ -825,6 +1038,7 @@ def api_claim_anomaly(payload: ClaimAnomalyPayload):
         "UPDATE users SET balance = ?, last_anomaly_claimed = ? WHERE user_id = ?",
         (new_bal, anom["anomaly_id"], uid),
     )
+    log_user_event(uid, anom["icon"], f"Аномалия: {anom['title']}", f"+{reward:.6f} GRAM", now)
     return {"ok": True, "reward_gram": reward, "user": get_user_dict(uid)}
 
 
@@ -862,6 +1076,7 @@ def api_claim_boss_reward(payload: AuthPayload):
         "UPDATE boss_contributions SET claimed = 1 WHERE raid_id = ? AND user_id = ?",
         (raid_id, uid),
     )
+    log_user_event(uid, "🏆", f"Награда за рейд #{boss[1]}", f"+{reward:.6f} GRAM")
     ensure_active_boss(time.time())
     return {"ok": True, "reward_gram": reward, "user": get_user_dict(uid)}
 
@@ -900,7 +1115,65 @@ def api_buy_gram_upgrade(payload: BuyUpgradePayload):
            WHERE user_id = ?""",
         (new_bal, new_tap, new_auto, new_max_e, json.dumps(purchased), uid),
     )
+    log_user_event(uid, "🛒", f"Куплено: {upg['name']}", f"-{cost:.6f} GRAM")
+
+    ref_id = int(r[8]) if r[8] else None
+    if ref_id and ref_id != uid:
+        ref_bonus = round(cost * REF_BONUS_SHARE, 10)
+        if ref_bonus > 0:
+            db.execute(
+                """UPDATE users
+                   SET balance = COALESCE(balance, 0.0) + ?,
+                       ref_earned = COALESCE(ref_earned, 0.0) + ?
+                   WHERE user_id = ?""",
+                (ref_bonus, ref_bonus, ref_id),
+            )
+            log_user_event(ref_id, "👥", "Бонус с улучшения реферала", f"+{ref_bonus:.8f} GRAM")
+
     return {"ok": True, "user": get_user_dict(uid)}
+
+
+@app.post("/api/usdt/action")
+def api_usdt_action(payload: UsdtActionPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    r = sync_user(uid, uname)
+
+    act = (payload.action or "").strip().lower()
+    amt = float(payload.amount or 0.0)
+    if amt <= 0:
+        raise HTTPException(status_code=400, detail="Сумма должна быть больше нуля")
+
+    usdt_bal = float(r[21] or 0.0)
+    usdt_dep = float(r[22] or 0.0)
+    usdt_wd = float(r[23] or 0.0)
+
+    if act == "deposit":
+        new_bal = round(usdt_bal + amt, 4)
+        new_dep = round(usdt_dep + amt, 4)
+        db.execute(
+            "UPDATE users SET usdt_balance = ?, usdt_deposited = ? WHERE user_id = ?",
+            (new_bal, new_dep, uid),
+        )
+        log_user_event(uid, "💵", "Пополнение USDT", f"+{amt:.2f} USDT")
+        return {"ok": True, "message": f"Пополнено +{amt:.2f} USDT", "user": get_user_dict(uid)}
+
+    if act == "withdraw":
+        addr = (payload.address or "").strip()
+        if len(addr) < 6:
+            raise HTTPException(status_code=400, detail="Укажите корректный адрес кошелька")
+        if usdt_bal < amt:
+            raise HTTPException(status_code=400, detail="Недостаточно USDT на балансе")
+        new_bal = round(usdt_bal - amt, 4)
+        new_wd = round(usdt_wd + amt, 4)
+        db.execute(
+            "UPDATE users SET usdt_balance = ?, usdt_withdrawn = ? WHERE user_id = ?",
+            (new_bal, new_wd, uid),
+        )
+        log_user_event(uid, "📤", "Вывод USDT", f"-{amt:.2f} USDT")
+        return {"ok": True, "message": f"Заявка на вывод {amt:.2f} USDT оформлена", "user": get_user_dict(uid)}
+
+    raise HTTPException(status_code=400, detail="Неизвестное действие USDT")
 
 
 @app.post("/api/admin/gram")
@@ -928,7 +1201,11 @@ async def api_admin_gram(payload: AdminGramPayload):
 async def cmd_start(message: Message):
     uid = message.from_user.id
     uname = message.from_user.username or message.from_user.first_name or ""
-    sync_user(uid, uname)
+    parts = (message.text or "").split(maxsplit=1)
+    ref_id = None
+    if len(parts) > 1 and parts[1].strip().isdigit():
+        ref_id = int(parts[1].strip())
+    sync_user(uid, uname, referrer_id=ref_id)
     app_url = WEBAPP_URL if WEBAPP_URL.startswith("https://") else "https://miner-g6xq.onrender.com"
     kb = ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text="⛏️ Открыть Gram Miner", web_app=WebAppInfo(url=app_url))]],
@@ -1016,7 +1293,7 @@ HTML_PAGE = """<!DOCTYPE html>
       background: radial-gradient(circle at top, #132238 0%, var(--bg) 62%);
       color: var(--text);
       min-height: 100vh;
-      padding: 12px 12px 84px;
+      padding: 12px 12px 88px;
     }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
     .header-card, .card, .item-card {
@@ -1141,7 +1418,7 @@ HTML_PAGE = """<!DOCTYPE html>
       padding: 9px 12px;
       cursor: pointer;
     }
-    .btn-sec { background: rgba(30, 41, 59, 0.9); color: var(--text); }
+    .btn-sec { background: rgba(30, 41, 59, 0.9); color: var(--text); margin-top: 8px; }
     .boost-btn { background: rgba(30, 41, 59, 0.85); font-size: 11px; padding: 7px 8px; }
     .input {
       width: 100%;
@@ -1169,8 +1446,8 @@ HTML_PAGE = """<!DOCTYPE html>
       right: 10px;
       bottom: 10px;
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
       padding: 6px;
       border-radius: 20px;
       background: rgba(15, 23, 42, 0.94);
@@ -1180,11 +1457,11 @@ HTML_PAGE = """<!DOCTYPE html>
     .tab-btn {
       border: 0;
       border-radius: 14px;
-      padding: 9px 6px;
+      padding: 9px 4px;
       background: transparent;
       color: var(--muted);
       font-weight: 800;
-      font-size: 12px;
+      font-size: 11px;
       cursor: pointer;
     }
     .tab-btn.active { background: rgba(56, 189, 248, 0.18); color: #fff; }
@@ -1229,6 +1506,10 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="bar" style="margin-top:8px;">
         <div class="fill" id="energyFill" style="width:100%; background:linear-gradient(90deg, #38bdf8, #34d399);"></div>
       </div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:8px;">
+        <button type="button" class="boost-btn mono" id="turboBoostBtn">🚀 Турбо x2</button>
+        <button type="button" class="boost-btn mono" id="refillBoostBtn">🔋 Пополнить (3/3)</button>
+      </div>
     </div>
 
     <div class="heat-card" id="heatCard">
@@ -1241,6 +1522,16 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
       <div class="bar" style="margin-top:8px;">
         <div class="fill" id="heatFill" style="width:0%; background:linear-gradient(90deg, #38bdf8, #fbbf24, #ef4444);"></div>
+      </div>
+    </div>
+
+    <div class="card energy-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+        <div>
+          <div style="font-size:12px; font-weight:800;">🏦 Хранилище авто-дохода</div>
+          <div class="mono" style="font-size:10px; color:var(--muted); margin-top:2px;" id="vaultText">Накоплено: 0.00000000 GRAM</div>
+        </div>
+        <button type="button" class="btn-claim mono" id="claimVaultBtn" style="padding:7px 10px; font-size:10px;">💎 Забрать</button>
       </div>
     </div>
 
@@ -1267,10 +1558,50 @@ HTML_PAGE = """<!DOCTYPE html>
     <div id="upgradesList" style="width:100%; max-width:420px;"></div>
   </section>
 
+  <section class="panel" id="panel-usdt">
+    <div class="card" style="width:100%; max-width:420px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-weight:800; font-size:14px;">💵 Баланс USDT</span>
+        <span class="badge mono" id="usdtBalBadge">0.00 USDT</span>
+      </div>
+      <div class="hint mono" id="usdtStats">Пополнено: 0.00 • Выведено: 0.00 USDT</div>
+      <input class="input mono" id="usdtAmountInput" type="number" step="0.01" placeholder="Сумма USDT (например, 10)" />
+      <input class="input mono" id="usdtAddressInput" type="text" placeholder="Адрес кошелька для вывода (TON / TRC20)" />
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px;">
+        <button type="button" class="btn-claim" id="usdtDepositBtn">➕ Пополнить</button>
+        <button type="button" class="btn-sec" style="margin-top:0;" id="usdtWithdrawBtn">📤 Вывести</button>
+      </div>
+    </div>
+  </section>
+
   <section class="panel" id="panel-profile">
     <div class="card" style="width:100%; max-width:420px;">
       <div style="font-weight:800; font-size:14px;" id="profileName">Игрок</div>
       <div class="hint mono" id="profileStats">Тапов: 0 • За клик: 0.00000001 GRAM</div>
+    </div>
+
+    <div class="card" style="width:100%; max-width:420px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-weight:800; font-size:14px;">🎁 Ежедневный бонус</span>
+        <span class="badge mono" id="dailyStreakBadge">Серия: 0 дн.</span>
+      </div>
+      <div class="hint mono" id="dailyHint">Награда: +0.000050 GRAM</div>
+      <button type="button" class="btn-claim" style="width:100%; margin-top:8px;" id="dailyClaimBtn">Забрать бонус дня</button>
+    </div>
+
+    <div class="card" style="width:100%; max-width:420px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-weight:800; font-size:14px;">👥 Реферальная система</span>
+        <span class="badge mono" id="refCountBadge">Друзей: 0</span>
+      </div>
+      <div class="hint mono" id="refEarnedText">Заработано с рефералов: 0.00000000 GRAM (10% с улучшений)</div>
+      <input class="input mono" id="refLinkInput" type="text" readonly />
+      <button type="button" class="btn-sec" id="copyRefBtn">📋 Скопировать реферальную ссылку</button>
+    </div>
+
+    <div class="card" style="width:100%; max-width:420px;">
+      <div style="font-weight:800; font-size:14px; margin-bottom:6px;">📜 Журнал событий</div>
+      <div class="hist-list" id="eventsList" style="max-height:150px;"></div>
     </div>
 
     <div class="card" id="adminPanelCard" style="width:100%; max-width:420px; display:none; border-color: rgba(251, 191, 36, 0.45);">
@@ -1296,6 +1627,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <nav class="bottom-nav">
     <button type="button" class="tab-btn active" data-tab="mine">⛏️ Майнинг</button>
     <button type="button" class="tab-btn" data-tab="shop">🛒 Улучшения</button>
+    <button type="button" class="tab-btn" data-tab="usdt">💵 USDT</button>
     <button type="button" class="tab-btn" data-tab="profile">👤 Профиль</button>
   </nav>
 
@@ -1413,6 +1745,34 @@ HTML_PAGE = """<!DOCTYPE html>
       if (subEl) subEl.textContent = `Множитель: ${mult.toFixed(2)}x • Риск перегрева: ${risk}`;
     }
 
+    function renderBoostsAndVault() {
+      if (!state) return;
+      const b = state.boosts || {};
+      const turboLeft = Number(b.turbo_active_left || 0);
+      const turboCd = Number(b.turbo_cooldown_left || 0);
+      const turboBtn = document.getElementById("turboBoostBtn");
+      if (turboLeft > 0) {
+        turboBtn.textContent = `🚀 Турбо x2 (${Math.ceil(turboLeft)}с)`;
+        turboBtn.disabled = true;
+      } else if (turboCd > 0) {
+        turboBtn.textContent = `⏳ Турбо (${Math.ceil(turboCd)}с)`;
+        turboBtn.disabled = true;
+      } else {
+        turboBtn.textContent = "🚀 Турбо x2";
+        turboBtn.disabled = false;
+      }
+
+      const charges = Number(b.refill_charges || 0);
+      const maxCharges = Number(b.refill_max || 3);
+      const refillBtn = document.getElementById("refillBoostBtn");
+      refillBtn.textContent = `🔋 Пополнить (${charges}/${maxCharges})`;
+      refillBtn.disabled = charges <= 0;
+
+      const vaultVal = Number(state.vault_gram || 0);
+      document.getElementById("vaultText").textContent = `Накоплено: ${vaultVal.toFixed(8)} GRAM`;
+      document.getElementById("claimVaultBtn").disabled = vaultVal <= 0;
+    }
+
     function renderAnomaly() {
       if (!state) return;
       const a = state.anomaly;
@@ -1504,6 +1864,42 @@ HTML_PAGE = """<!DOCTYPE html>
       });
     }
 
+    function renderDailyAndEvents() {
+      if (!state) return;
+      const d = state.daily || {};
+      const claimed = Boolean(d.claimed_today);
+      document.getElementById("dailyStreakBadge").textContent = `Серия: ${Number(d.streak || 0)} дн.`;
+      document.getElementById("dailyHint").textContent = `Награда: +${Number(d.reward_gram || 0.00005).toFixed(6)} GRAM`;
+      const dBtn = document.getElementById("dailyClaimBtn");
+      dBtn.disabled = claimed;
+      dBtn.textContent = claimed ? "Получено сегодня" : "Забрать бонус дня";
+
+      const evList = document.getElementById("eventsList");
+      const events = state.events || [];
+      evList.innerHTML = events.length
+        ? events.map(ev => `
+            <div class="hist-row">
+              <div><span>${ev.icon}</span> <b>${ev.title}</b> <span class="mono" style="color:var(--muted);">${ev.time}</span></div>
+              <div class="mono" style="color:#7dd3fc;">${ev.delta}</div>
+            </div>
+          `).join("")
+        : `<div class="hint">Событий пока нет.</div>`;
+    }
+
+    function renderUsdtAndRefs() {
+      if (!state) return;
+      const uBal = Number(state.usdt_balance || 0);
+      const uDep = Number(state.usdt_deposited || 0);
+      const uWd = Number(state.usdt_withdrawn || 0);
+      document.getElementById("usdtBalBadge").textContent = `${uBal.toFixed(2)} USDT`;
+      document.getElementById("usdtStats").textContent = `Пополнено: ${uDep.toFixed(2)} • Выведено: ${uWd.toFixed(2)} USDT`;
+
+      document.getElementById("refCountBadge").textContent = `Друзей: ${Number(state.ref_count || 0)}`;
+      document.getElementById("refEarnedText").textContent =
+        `Заработано с рефералов: ${Number(state.ref_earned || 0).toFixed(8)} GRAM (10% с улучшений)`;
+      document.getElementById("refLinkInput").value = state.ref_link || "";
+    }
+
     function render() {
       if (!state) return;
       document.getElementById("balanceVal").textContent = Number(state.balance || 0).toFixed(8);
@@ -1517,9 +1913,12 @@ HTML_PAGE = """<!DOCTYPE html>
         `Тапов: ${state.total_taps || 0} • За клик: ${Number(state.reward_per_tap || 0).toFixed(8)} GRAM`;
       document.getElementById("adminPanelCard").style.display = state.is_admin ? "block" : "none";
       renderHeat();
+      renderBoostsAndVault();
       renderAnomaly();
       renderBoss();
       renderUpgrades();
+      renderDailyAndEvents();
+      renderUsdtAndRefs();
     }
 
     async function flushTaps() {
@@ -1592,6 +1991,50 @@ HTML_PAGE = """<!DOCTYPE html>
       render();
     });
 
+    async function activateBoost(boostType) {
+      const res = await fetch(`${API_URL}/api/boost`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, boost_type: boostType })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Буст недоступен");
+      state = data.user;
+      playWinSound(false);
+      render();
+    }
+
+    document.getElementById("turboBoostBtn").addEventListener("click", () => activateBoost("turbo"));
+    document.getElementById("refillBoostBtn").addEventListener("click", () => activateBoost("refill"));
+
+    document.getElementById("claimVaultBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_URL}/api/claim-vault`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Хранилище пустое");
+      state = data.user;
+      playWinSound(false);
+      render();
+      tg.showAlert(`Собрано из хранилища: +${Number(data.claimed_gram).toFixed(8)} GRAM!`);
+    });
+
+    document.getElementById("dailyClaimBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_URL}/api/daily-claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Бонус недоступен");
+      state = data.user;
+      playWinSound(true);
+      render();
+      tg.showAlert(`Ежедневный бонус (день ${data.streak}): +${Number(data.reward_gram).toFixed(6)} GRAM!`);
+    });
+
     document.getElementById("coolCoreBtn").addEventListener("click", async () => {
       const res = await fetch(`${API_URL}/api/cool-core`, {
         method: "POST",
@@ -1636,6 +2079,36 @@ HTML_PAGE = """<!DOCTYPE html>
       tg.showAlert(`Награда за рейд получена: +${Number(data.reward_gram).toFixed(6)} GRAM!`);
     });
 
+    async function handleUsdtAction(action) {
+      const amount = parseFloat(document.getElementById("usdtAmountInput").value);
+      const address = document.getElementById("usdtAddressInput").value.trim();
+      if (isNaN(amount) || amount <= 0) return tg.showAlert("Введите сумму USDT больше нуля");
+      const res = await fetch(`${API_URL}/api/usdt/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, action, amount, address })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Ошибка операции USDT");
+      state = data.user;
+      playWinSound(false);
+      render();
+      tg.showAlert(data.message || "Операция выполнена");
+    }
+
+    document.getElementById("usdtDepositBtn").addEventListener("click", () => handleUsdtAction("deposit"));
+    document.getElementById("usdtWithdrawBtn").addEventListener("click", () => handleUsdtAction("withdraw"));
+
+    document.getElementById("copyRefBtn").addEventListener("click", () => {
+      const inp = document.getElementById("refLinkInput");
+      if (!inp || !inp.value) return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(inp.value).catch(() => {});
+      }
+      inp.select();
+      tg.showAlert("Реферальная ссылка скопирована!");
+    });
+
     document.querySelectorAll("[data-add-gram]").forEach(btn => {
       btn.addEventListener("click", () => {
         const cur = parseFloat(document.getElementById("adminGramAmount").value) || 0;
@@ -1673,6 +2146,14 @@ HTML_PAGE = """<!DOCTYPE html>
       }
       if (Number(state.auto_per_sec || 0) > 0) {
         state.balance = Number(state.balance || 0) + Number(state.auto_per_sec || 0);
+        state.vault_gram = Number(state.vault_gram || 0) + Number(state.auto_per_sec || 0);
+      }
+      if (state.boosts) {
+        if (Number(state.boosts.turbo_active_left || 0) > 0) {
+          state.boosts.turbo_active_left = Math.max(0, Number(state.boosts.turbo_active_left) - 1);
+        } else if (Number(state.boosts.turbo_cooldown_left || 0) > 0) {
+          state.boosts.turbo_cooldown_left = Math.max(0, Number(state.boosts.turbo_cooldown_left) - 1);
+        }
       }
       state.heat = Math.max(0, Number(state.heat || 0) - 3.5);
       if (state.anomaly && state.anomaly.active && !state.anomaly.claimed) {
