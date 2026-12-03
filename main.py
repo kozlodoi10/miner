@@ -332,7 +332,7 @@ class DBAdapter:
     def __init__(self):
         if USE_PG:
             if psycopg2 is None:
-                raise RuntimeError("Установите psycopg2-binary в requirements.txt для работы с PostgreSQL")
+                raise RuntimeError("Установите psycopg2-binary в requirements.txt для работы с БД")
             self.conn = psycopg2.connect(DATABASE_URL, sslmode="require")
             self.conn.autocommit = True
         else:
@@ -1032,7 +1032,6 @@ def get_user_dict(user_id: int):
         "deposits": history["deposits"],
         "withdrawals": history["withdrawals"],
         "global_stats": global_stats,
-        "storage_backend": "PostgreSQL" if USE_PG else "SQLite",
     }
 
 
@@ -1273,12 +1272,13 @@ HTML_PAGE = """<!DOCTYPE html>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root {
-      --bg: var(--tg-theme-bg-color, #050811);
-      --surface: var(--tg-theme-secondary-bg-color, rgba(15, 23, 42, 0.86));
-      --border: rgba(148, 163, 184, 0.16);
-      --border-hi: rgba(56, 189, 248, 0.45);
-      --cyan: var(--tg-theme-link-color, #38bdf8);
+      --bg: var(--tg-theme-bg-color, #040711);
+      --surface: var(--tg-theme-secondary-bg-color, rgba(16, 25, 46, 0.9));
+      --border: rgba(148, 163, 184, 0.18);
+      --border-hi: rgba(56, 189, 248, 0.52);
+      --cyan: #38bdf8;
       --indigo: #818cf8;
+      --violet: #c084fc;
       --emerald: #34d399;
       --usdt: #26a17b;
       --amber: #fbbf24;
@@ -1293,67 +1293,88 @@ HTML_PAGE = """<!DOCTYPE html>
       min-height: 100vh;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
       background:
-        radial-gradient(ellipse 85% 45% at 50% -8%, rgba(56, 189, 248, 0.24), transparent 65%),
-        radial-gradient(ellipse 65% 35% at 88% 15%, rgba(129, 140, 248, 0.16), transparent 60%),
+        radial-gradient(ellipse 90% 48% at 50% -10%, rgba(56, 189, 248, 0.28), transparent 65%),
+        radial-gradient(ellipse 70% 38% at 90% 14%, rgba(192, 132, 252, 0.18), transparent 60%),
+        radial-gradient(ellipse 65% 35% at 10% 35%, rgba(52, 211, 153, 0.1), transparent 60%),
         var(--bg);
       color: var(--text);
       display: flex;
       flex-direction: column;
-      padding: 12px 12px 26px;
+      padding: 12px 12px 28px;
       gap: 10px;
       user-select: none;
     }
     .mono { font-family: var(--num); font-variant-numeric: tabular-nums; }
     .header-card {
-      background: linear-gradient(160deg, rgba(20, 30, 54, 0.94), rgba(9, 14, 26, 0.97));
-      border: 1px solid var(--border);
-      border-radius: 20px;
-      padding: 13px 15px;
+      background: linear-gradient(160deg, rgba(24, 36, 66, 0.96), rgba(8, 13, 25, 0.98));
+      border: 1px solid rgba(125, 211, 252, 0.24);
+      border-radius: 22px;
+      padding: 14px 15px;
+      box-shadow: 0 14px 34px rgba(2, 6, 23, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
     }
     .header-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .profile-box { display: flex; align-items: center; gap: 10px; min-width: 0; }
     .avatar-wrap {
-      width: 38px; height: 38px; border-radius: 50%;
-      border: 1.5px solid rgba(125, 211, 252, 0.65);
-      background: linear-gradient(135deg, #1e3a8a, #0f172a);
+      width: 40px; height: 40px; border-radius: 50%;
+      border: 1.5px solid rgba(125, 211, 252, 0.75);
+      background: linear-gradient(135deg, #2563eb, #7c3aed, #0f172a);
       display: flex; align-items: center; justify-content: center;
-      font-weight: 800; font-size: 14px; color: #e0f2fe;
+      font-weight: 800; font-size: 14px; color: #f8fafc;
+      box-shadow: 0 6px 16px rgba(56, 189, 248, 0.28);
       overflow: hidden; flex-shrink: 0;
     }
     .avatar-wrap img { width: 100%; height: 100%; object-fit: cover; display: none; }
     .user-meta { display: flex; flex-direction: column; min-width: 0; }
     .user-name { font-size: 13px; font-weight: 800; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .brand { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); margin-top: 2px; }
-    .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
-    .auto-pill { font-size: 10px; font-weight: 700; color: #a5f3fc; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.28); padding: 4px 8px; border-radius: 999px; white-space: nowrap; }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 10px var(--emerald); }
+    .auto-pill {
+      font-size: 10px; font-weight: 800; color: #e0f2fe;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(129, 140, 248, 0.2));
+      border: 1px solid rgba(125, 211, 252, 0.36);
+      padding: 5px 9px; border-radius: 999px; white-space: nowrap;
+      box-shadow: 0 4px 12px rgba(2, 6, 23, 0.45);
+    }
 
-    .bal-row { margin-top: 8px; font-size: 25px; font-weight: 800; }
-    .bal-unit { font-size: 12px; color: var(--cyan); margin-left: 5px; }
-    .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
-    .metric { background: rgba(2, 6, 23, 0.52); border-radius: 12px; padding: 7px 10px; }
-    .metric-l { font-size: 10px; text-transform: uppercase; color: var(--muted); }
-    .metric-v { font-size: 11px; font-weight: 700; margin-top: 2px; }
+    .bal-row { margin-top: 8px; font-size: 26px; font-weight: 900; letter-spacing: -0.02em; }
+    .bal-unit { font-size: 12px; color: var(--cyan); margin-left: 6px; font-weight: 800; }
+    .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(148, 163, 184, 0.14); }
+    .metric {
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.75), rgba(2, 6, 23, 0.65));
+      border: 1px solid rgba(148, 163, 184, 0.12);
+      border-radius: 13px; padding: 8px 10px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    }
+    .metric-l { font-size: 10px; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+    .metric-v { font-size: 11px; font-weight: 800; margin-top: 2px; color: #f1f5f9; }
 
     .tabs {
       display: grid;
       grid-template-columns: repeat(6, 1fr);
-      gap: 3px;
-      background: rgba(11, 17, 32, 0.92);
+      gap: 4px;
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.94), rgba(8, 13, 24, 0.96));
       padding: 4px;
-      border-radius: 15px;
-      border: 1px solid var(--border);
+      border-radius: 16px;
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      box-shadow: 0 10px 24px rgba(2, 6, 23, 0.6);
     }
     .tab-btn {
       border: 1px solid transparent;
       background: transparent;
       color: var(--muted);
-      padding: 8px 1px;
-      border-radius: 11px;
-      font-weight: 700;
+      padding: 8px 2px;
+      border-radius: 12px;
+      font-weight: 800;
       font-size: 9px;
       cursor: pointer;
+      transition: all 0.16s ease;
     }
-    .tab-btn.active { background: #1e293b; color: var(--text); border-color: var(--border-hi); }
+    .tab-btn.active {
+      background: linear-gradient(145deg, rgba(56, 189, 248, 0.24), rgba(99, 102, 241, 0.25));
+      color: var(--text);
+      border-color: rgba(125, 211, 252, 0.5);
+      box-shadow: 0 4px 14px rgba(56, 189, 248, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    }
 
     .panel { display: none; flex-direction: column; gap: 10px; flex: 1; }
     .panel.active { display: flex; animation: panelIn 0.2s ease; }
@@ -1363,114 +1384,330 @@ HTML_PAGE = """<!DOCTYPE html>
     .surge-banner {
       width: 100%; max-width: 390px;
       display: flex; justify-content: space-between; align-items: center; gap: 8px;
-      background: linear-gradient(135deg, rgba(251, 191, 36, 0.16), rgba(56, 189, 248, 0.12));
-      border: 1px solid rgba(251, 191, 36, 0.45);
-      border-radius: 15px; padding: 9px 12px; font-size: 11px;
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.22), rgba(56, 189, 248, 0.14));
+      border: 1px solid rgba(251, 191, 36, 0.52);
+      border-radius: 16px; padding: 10px 12px; font-size: 11px;
+      box-shadow: 0 8px 22px rgba(251, 191, 36, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.12);
     }
     .surge-banner.idle {
-      background: rgba(18, 27, 46, 0.72);
+      background: linear-gradient(160deg, rgba(20, 30, 52, 0.85), rgba(10, 16, 30, 0.92));
       border-color: var(--border);
       color: var(--muted);
+      box-shadow: 0 6px 18px rgba(2, 6, 23, 0.45);
     }
-    .mine-wrap { position: relative; width: 220px; height: 220px; display: flex; align-items: center; justify-content: center; }
+    .mine-wrap { position: relative; width: 224px; height: 224px; display: flex; align-items: center; justify-content: center; }
     .orbit-ring {
-      position: absolute; width: 208px; height: 208px; border-radius: 50%;
-      border: 1.5px dashed rgba(56, 189, 248, 0.42);
+      position: absolute; width: 212px; height: 212px; border-radius: 50%;
+      border: 1.5px dashed rgba(125, 211, 252, 0.48);
+      box-shadow: 0 0 22px rgba(56, 189, 248, 0.15);
       animation: spinRing 14s linear infinite; pointer-events: none;
     }
     .orbit-ring.turbo {
-      border-color: rgba(251, 191, 36, 0.85);
-      box-shadow: 0 0 24px rgba(251, 191, 36, 0.25);
+      border-color: rgba(251, 191, 36, 0.9);
+      box-shadow: 0 0 28px rgba(251, 191, 36, 0.32);
       animation: spinRing 3.5s linear infinite;
     }
     @keyframes spinRing { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
     .ripple {
-      position: absolute; width: 192px; height: 192px; border-radius: 50%;
-      border: 2px solid rgba(56, 189, 248, 0.65); pointer-events: none;
+      position: absolute; width: 194px; height: 194px; border-radius: 50%;
+      border: 2px solid rgba(56, 189, 248, 0.72); pointer-events: none;
       animation: rippleOut 0.55s ease-out forwards;
     }
     @keyframes rippleOut { 0% { opacity: 0.85; transform: scale(0.96); } 100% { opacity: 0; transform: scale(1.24); } }
     .mine-btn {
-      position: relative; z-index: 2; width: 192px; height: 192px; border-radius: 50%;
-      border: 2px solid rgba(125, 211, 252, 0.62);
-      background: radial-gradient(circle at 35% 25%, rgba(56, 189, 248, 0.32), transparent 58%), linear-gradient(160deg, #172544, #070b14 78%);
+      position: relative; z-index: 2; width: 194px; height: 194px; border-radius: 50%;
+      border: 2px solid rgba(125, 211, 252, 0.72);
+      background:
+        radial-gradient(circle at 32% 22%, rgba(125, 211, 252, 0.36), transparent 54%),
+        radial-gradient(circle at 75% 80%, rgba(129, 140, 248, 0.22), transparent 60%),
+        linear-gradient(160deg, #1d325c, #070c18 80%);
       color: var(--text); cursor: pointer;
       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
-      box-shadow: 0 14px 38px rgba(2, 6, 23, 0.85), inset 0 0 22px rgba(56, 189, 248, 0.16);
+      box-shadow:
+        0 18px 42px rgba(2, 6, 23, 0.88),
+        0 0 28px rgba(56, 189, 248, 0.22),
+        inset 0 2px 6px rgba(255, 255, 255, 0.18),
+        inset 0 -10px 24px rgba(2, 6, 23, 0.75);
       transition: transform 0.06s ease;
     }
     .mine-btn.turbo-mode {
-      border-color: rgba(251, 191, 36, 0.9);
-      box-shadow: 0 0 34px rgba(251, 191, 36, 0.35), inset 0 0 24px rgba(251, 191, 36, 0.22);
+      border-color: rgba(251, 191, 36, 0.95);
+      box-shadow:
+        0 18px 44px rgba(2, 6, 23, 0.9),
+        0 0 36px rgba(251, 191, 36, 0.42),
+        inset 0 2px 8px rgba(254, 240, 138, 0.35);
     }
     .mine-btn:active, .mine-btn.tapped { transform: scale(0.93); }
-    .mine-title { font-size: 17px; font-weight: 800; letter-spacing: 0.06em; }
-    .mine-sub { font-size: 11px; font-weight: 700; color: #7dd3fc; background: rgba(56, 189, 248, 0.15); padding: 3px 10px; border-radius: 999px; }
-    .float-gain { position: absolute; z-index: 5; pointer-events: none; font-weight: 800; font-size: 12px; color: #7dd3fc; text-shadow: 0 2px 10px rgba(0,0,0,0.85); animation: floatUp 0.72s ease-out forwards; }
+    .mine-title { font-size: 17px; font-weight: 900; letter-spacing: 0.07em; text-shadow: 0 2px 10px rgba(0,0,0,0.6); }
+    .mine-sub {
+      font-size: 11px; font-weight: 800; color: #e0f2fe;
+      background: rgba(56, 189, 248, 0.22); border: 1px solid rgba(125, 211, 252, 0.35);
+      padding: 3px 10px; border-radius: 999px;
+    }
+    .float-gain { position: absolute; z-index: 5; pointer-events: none; font-weight: 800; font-size: 12px; color: #bae6fd; text-shadow: 0 2px 12px rgba(0,0,0,0.9); animation: floatUp 0.72s ease-out forwards; }
     @keyframes floatUp { 0% { opacity: 1; transform: translateY(0) scale(0.95); } 100% { opacity: 0; transform: translateY(-76px) scale(1.08); } }
 
-    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 17px; padding: 13px 14px; }
+    .card {
+      background: linear-gradient(165deg, rgba(21, 32, 56, 0.92), rgba(10, 16, 29, 0.96));
+      border: 1px solid var(--border);
+      border-radius: 19px;
+      padding: 13px 14px;
+      box-shadow: 0 12px 28px rgba(2, 6, 23, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
     .energy-card { width: 100%; max-width: 390px; }
-    .energy-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 7px; font-weight: 600; }
-    .bar { height: 9px; border-radius: 999px; background: rgba(2, 6, 23, 0.85); overflow: hidden; }
-    .fill { height: 100%; width: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--cyan), var(--indigo)); transition: width 0.2s ease; }
-    .mini-prog { height: 4px; border-radius: 999px; background: rgba(2, 6, 23, 0.75); overflow: hidden; margin-top: 6px; }
+    .energy-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 7px; font-weight: 700; }
+    .bar {
+      height: 10px; border-radius: 999px;
+      background: rgba(2, 6, 23, 0.9);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      overflow: hidden;
+      box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.65);
+    }
+    .fill {
+      height: 100%; width: 100%; border-radius: 999px;
+      background: linear-gradient(90deg, #38bdf8, #818cf8, #c084fc);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+      transition: width 0.2s ease;
+    }
+    .mini-prog { height: 5px; border-radius: 999px; background: rgba(2, 6, 23, 0.85); overflow: hidden; margin-top: 6px; }
     .mini-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #34d399); }
 
     .boost-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%; max-width: 390px; }
     .boost-btn {
-      border: 1px solid var(--border-hi); border-radius: 13px; padding: 9px 10px;
-      background: rgba(18, 27, 46, 0.92); color: var(--text); font-size: 11px; font-weight: 700; cursor: pointer;
+      border: 1px solid rgba(125, 211, 252, 0.42); border-radius: 14px; padding: 10px 10px;
+      background: linear-gradient(160deg, rgba(28, 42, 74, 0.95), rgba(12, 19, 36, 0.98));
+      color: var(--text); font-size: 11px; font-weight: 800; cursor: pointer;
+      box-shadow: 0 8px 20px rgba(2, 6, 23, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.1);
     }
+    .boost-btn:active { transform: translateY(1px); }
     .vault-row {
       display: flex; justify-content: space-between; align-items: center; gap: 10px;
       width: 100%; max-width: 390px;
-      background: rgba(18, 27, 46, 0.9); border: 1px solid var(--border); border-radius: 15px; padding: 10px 12px;
+      background: linear-gradient(160deg, rgba(22, 34, 60, 0.94), rgba(11, 17, 32, 0.98));
+      border: 1px solid rgba(125, 211, 252, 0.24); border-radius: 16px; padding: 10px 13px;
+      box-shadow: 0 10px 24px rgba(2, 6, 23, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.07);
     }
 
-    .sec-head { font-size: 11px; font-weight: 800; letter-spacing: 0.05em; text-transform: uppercase; color: #cbd5e1; margin-top: 4px; }
-    .item-card { background: rgba(18, 27, 46, 0.9); border: 1px solid var(--border); border-radius: 16px; padding: 12px 13px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-    .item-card.affordable { border-color: rgba(52, 211, 153, 0.42); }
+    .sec-head { font-size: 11px; font-weight: 800; letter-spacing: 0.05em; text-transform: uppercase; color: #e2e8f0; margin-top: 4px; }
+    .item-card {
+      background: linear-gradient(160deg, rgba(22, 33, 58, 0.94), rgba(11, 17, 32, 0.98));
+      border: 1px solid var(--border); border-radius: 17px; padding: 12px 13px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      box-shadow: 0 10px 24px rgba(2, 6, 23, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+    .item-card.affordable {
+      border-color: rgba(52, 211, 153, 0.5);
+      box-shadow: 0 10px 26px rgba(16, 185, 129, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
     .item-title { font-weight: 800; font-size: 13px; }
-    .badge { font-size: 10px; font-weight: 700; color: #e2e8f0; background: rgba(148, 163, 184, 0.16); padding: 2px 7px; border-radius: 999px; margin-left: 6px; }
+    .badge {
+      font-size: 10px; font-weight: 800; color: #f8fafc;
+      background: rgba(148, 163, 184, 0.2); border: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 2px 7px; border-radius: 999px; margin-left: 6px;
+    }
     .item-desc { font-size: 11px; color: var(--muted); margin-top: 3px; }
     .item-stat { font-size: 11px; color: #7dd3fc; font-weight: 700; margin-top: 5px; }
 
-    .btn-gram { border: none; border-radius: 12px; padding: 10px 11px; background: linear-gradient(135deg, #38bdf8, #2563eb); color: #fff; font-weight: 800; font-size: 10px; cursor: pointer; white-space: nowrap; }
-    .btn-usdt { border: none; border-radius: 12px; padding: 10px 12px; background: linear-gradient(135deg, var(--usdt), #047857); color: #fff; font-weight: 800; font-size: 11px; cursor: pointer; white-space: nowrap; }
-    .btn-claim { border: none; border-radius: 12px; padding: 10px 12px; background: linear-gradient(135deg, #34d399, #059669); color: #04130d; font-weight: 800; font-size: 11px; cursor: pointer; white-space: nowrap; }
-    .btn-disabled { border: 1px solid var(--border); border-radius: 12px; padding: 10px 11px; background: rgba(30, 41, 59, 0.55); color: var(--muted); font-weight: 700; font-size: 10px; white-space: nowrap; }
+    .btn-gram {
+      border: none; border-radius: 13px; padding: 10px 12px;
+      background: linear-gradient(135deg, #38bdf8, #2563eb);
+      color: #fff; font-weight: 800; font-size: 10px; cursor: pointer; white-space: nowrap;
+      box-shadow: 0 6px 16px rgba(37, 99, 235, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    }
+    .btn-usdt {
+      border: none; border-radius: 13px; padding: 10px 12px;
+      background: linear-gradient(135deg, #26a17b, #047857);
+      color: #fff; font-weight: 800; font-size: 11px; cursor: pointer; white-space: nowrap;
+      box-shadow: 0 6px 16px rgba(5, 150, 105, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+    .btn-claim {
+      border: none; border-radius: 13px; padding: 10px 12px;
+      background: linear-gradient(135deg, #34d399, #059669);
+      color: #04130d; font-weight: 900; font-size: 11px; cursor: pointer; white-space: nowrap;
+      box-shadow: 0 6px 16px rgba(52, 211, 153, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+    }
+    .btn-disabled {
+      border: 1px solid var(--border); border-radius: 13px; padding: 10px 11px;
+      background: rgba(30, 41, 59, 0.55); color: var(--muted); font-weight: 700; font-size: 10px; white-space: nowrap;
+    }
 
-    .btn-sec { width: 100%; margin-top: 8px; border: 1px solid var(--border-hi); border-radius: 12px; padding: 10px; background: rgba(56, 189, 248, 0.12); color: #e0f2fe; font-weight: 700; font-size: 12px; cursor: pointer; }
-    .btn-main { width: 100%; margin-top: 8px; border: none; border-radius: 12px; padding: 11px; background: linear-gradient(135deg, #38bdf8, #4f46e5); color: #fff; font-weight: 800; font-size: 12px; cursor: pointer; }
+    .btn-sec {
+      width: 100%; margin-top: 8px; border: 1px solid var(--border-hi); border-radius: 13px; padding: 10px;
+      background: linear-gradient(145deg, rgba(56, 189, 248, 0.18), rgba(79, 70, 229, 0.16));
+      color: #e0f2fe; font-weight: 800; font-size: 12px; cursor: pointer;
+      box-shadow: 0 6px 16px rgba(2, 6, 23, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    }
+    .btn-main {
+      width: 100%; margin-top: 8px; border: none; border-radius: 13px; padding: 11px;
+      background: linear-gradient(135deg, #38bdf8, #4f46e5);
+      color: #fff; font-weight: 800; font-size: 12px; cursor: pointer;
+      box-shadow: 0 8px 20px rgba(79, 70, 229, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    }
 
-    .input, .select { width: 100%; margin-top: 7px; background: rgba(2, 6, 23, 0.82); border: 1px solid var(--border); border-radius: 11px; padding: 10px 12px; color: var(--text); font-size: 12px; }
-    .ref-box { background: rgba(2, 6, 23, 0.75); border: 1px solid var(--border); border-radius: 11px; padding: 9px 11px; font-size: 11px; color: #93c5fd; word-break: break-all; margin-top: 8px; }
+    .input, .select {
+      width: 100%; margin-top: 7px;
+      background: rgba(2, 6, 23, 0.85); border: 1px solid var(--border); border-radius: 12px;
+      padding: 10px 12px; color: var(--text); font-size: 12px;
+      box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.55);
+    }
+    .ref-box { background: rgba(2, 6, 23, 0.78); border: 1px solid var(--border); border-radius: 12px; padding: 9px 11px; font-size: 11px; color: #93c5fd; word-break: break-all; margin-top: 8px; }
     .hint { font-size: 11px; color: var(--muted); margin-top: 5px; line-height: 1.4; }
     .ok { color: var(--emerald); font-weight: 700; }
     .warn { color: var(--amber); font-weight: 700; }
     .bad { color: var(--rose); font-weight: 700; }
-    .check-box { display: none; flex-direction: column; gap: 8px; background: rgba(38, 161, 123, 0.14); border: 1px solid rgba(52, 211, 153, 0.35); border-radius: 14px; padding: 11px; font-size: 12px; }
+    .check-box { display: none; flex-direction: column; gap: 8px; background: rgba(38, 161, 123, 0.16); border: 1px solid rgba(52, 211, 153, 0.4); border-radius: 15px; padding: 11px; font-size: 12px; }
 
     .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
-    .stat-box { background: rgba(2, 6, 23, 0.55); border: 1px solid var(--border); border-radius: 12px; padding: 9px 10px; }
-    .stat-k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .stat-box {
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.8), rgba(2, 6, 23, 0.68));
+      border: 1px solid rgba(148, 163, 184, 0.14); border-radius: 13px; padding: 9px 10px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    }
+    .stat-k { font-size: 10px; color: var(--muted); text-transform: uppercase; font-weight: 700; }
     .stat-v { font-size: 12px; font-weight: 800; margin-top: 3px; color: #f1f5f9; }
 
     .hist-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; max-height: 210px; overflow-y: auto; }
     .hist-row {
       display: flex; justify-content: space-between; align-items: center; gap: 8px;
-      background: rgba(2, 6, 23, 0.52); border: 1px solid rgba(148, 163, 184, 0.1);
+      background: rgba(2, 6, 23, 0.56); border: 1px solid rgba(148, 163, 184, 0.12);
       border-radius: 12px; padding: 9px 11px; font-size: 11px;
     }
     .hist-title { font-weight: 700; color: #e2e8f0; }
     .hist-sub { font-size: 10px; color: var(--muted); margin-top: 2px; }
     .leader-row {
       display: flex; justify-content: space-between; align-items: center; gap: 8px;
-      background: rgba(2, 6, 23, 0.52); border: 1px solid var(--border);
+      background: rgba(2, 6, 23, 0.56); border: 1px solid var(--border);
       border-radius: 12px; padding: 9px 11px; font-size: 11px;
     }
-    .leader-row.me { border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.1); }
+    .leader-row.me { border-color: rgba(56, 189, 248, 0.6); background: rgba(56, 189, 248, 0.12); }
+
+    .roulette-modal {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(2, 6, 23, 0.86);
+      backdrop-filter: blur(8px);
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .roulette-modal.open {
+      display: flex;
+      animation: panelIn 0.2s ease;
+    }
+    .roulette-box {
+      width: 100%;
+      max-width: 400px;
+      background: linear-gradient(165deg, rgba(22, 34, 62, 0.98), rgba(7, 11, 22, 0.99));
+      border: 1px solid rgba(125, 211, 252, 0.52);
+      border-radius: 22px;
+      padding: 16px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.88), 0 0 32px rgba(56, 189, 248, 0.18);
+    }
+    .roulette-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .roulette-title {
+      font-size: 14px;
+      font-weight: 800;
+    }
+    .roulette-stage {
+      position: relative;
+      height: 112px;
+      border-radius: 16px;
+      background: rgba(2, 6, 23, 0.94);
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      box-shadow: inset 0 3px 12px rgba(0, 0, 0, 0.85);
+      overflow: hidden;
+    }
+    .roulette-stage::before,
+    .roulette-stage::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 44px;
+      z-index: 3;
+      pointer-events: none;
+    }
+    .roulette-stage::before {
+      left: 0;
+      background: linear-gradient(90deg, rgba(2, 6, 23, 0.96), transparent);
+    }
+    .roulette-stage::after {
+      right: 0;
+      background: linear-gradient(270deg, rgba(2, 6, 23, 0.96), transparent);
+    }
+    .roulette-pointer {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 2px;
+      transform: translateX(-50%);
+      background: linear-gradient(180deg, #fbbf24, #38bdf8, #fbbf24);
+      box-shadow: 0 0 14px rgba(251, 191, 36, 0.9);
+      z-index: 4;
+      pointer-events: none;
+    }
+    .roulette-pointer::before {
+      content: "▼";
+      position: absolute;
+      top: -3px;
+      left: 50%;
+      transform: translateX(-50%);
+      font-size: 11px;
+      color: #fbbf24;
+      text-shadow: 0 0 10px rgba(251, 191, 36, 0.95);
+    }
+    .roulette-track {
+      display: flex;
+      align-items: center;
+      height: 100%;
+      gap: 8px;
+      padding: 0;
+      will-change: transform;
+      transform: translate3d(0, 0, 0);
+    }
+    .reel-card {
+      flex: 0 0 92px;
+      height: 88px;
+      border-radius: 13px;
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      background: linear-gradient(160deg, rgba(30, 41, 59, 0.92), rgba(15, 23, 42, 0.96));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 6px;
+      gap: 4px;
+      box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      transition: transform 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+    }
+    .reel-card.rare {
+      border-color: rgba(251, 191, 36, 0.6);
+      background: linear-gradient(160deg, rgba(146, 64, 14, 0.45), rgba(15, 23, 42, 0.96));
+    }
+    .reel-card.won {
+      transform: scale(1.06);
+      border-color: #fbbf24;
+      box-shadow: 0 0 24px rgba(251, 191, 36, 0.5);
+    }
+    .reel-icon { font-size: 20px; line-height: 1; }
+    .reel-label { font-size: 9px; font-weight: 800; line-height: 1.2; color: #f8fafc; word-break: break-word; }
+    .roulette-result {
+      margin-top: 12px;
+      min-height: 20px;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--amber);
+    }
   </style>
 </head>
 <body>
@@ -1479,39 +1716,39 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="profile-box">
         <div class="avatar-wrap" id="avatarWrap">
           <img id="avatarImg" alt="Avatar" />
-          <span id="avatarFallback">G</span>
+          <span id="avatarFallback">💎</span>
         </div>
         <div class="user-meta">
           <span class="user-name" id="userName">Майнер</span>
-          <span class="brand"><span class="dot"></span><span id="saveStatus">Стрик 1д • DB</span></span>
+          <span class="brand"><span class="dot"></span><span id="saveStatus">✨ Стрик 1д • Сеть активна</span></span>
         </div>
       </div>
-      <div class="auto-pill mono" id="autoBadge">+0.00000001/с</div>
+      <div class="auto-pill mono" id="autoBadge">⚙️ +0.00000001/с</div>
     </div>
-    <div class="bal-row mono"><span id="gramBalance">0.00000000</span><span class="bal-unit">GRAM</span></div>
+    <div class="bal-row mono"><span id="gramBalance">0.00000000</span><span class="bal-unit">💎 GRAM</span></div>
     <div class="metrics">
-      <div class="metric"><div class="metric-l">Сила клика</div><div class="metric-v mono" id="tapRate">+0.00000005</div></div>
-      <div class="metric"><div class="metric-l">Рефералы</div><div class="metric-v mono" id="headerRefs">0 / 15</div></div>
+      <div class="metric"><div class="metric-l">⚡ Сила клика</div><div class="metric-v mono" id="tapRate">+0.00000005</div></div>
+      <div class="metric"><div class="metric-l">👥 Рефералы</div><div class="metric-v mono" id="headerRefs">0 / 15</div></div>
     </div>
   </div>
 
   <div class="tabs">
-    <button class="tab-btn active" data-tab="mine">⛏ Майн</button>
-    <button class="tab-btn" data-tab="farm">🖥 Ферма</button>
-    <button class="tab-btn" data-tab="quests">📋 Задачи</button>
-    <button class="tab-btn" data-tab="groups">👥 Группы</button>
-    <button class="tab-btn" data-tab="ref">💸 Вывод</button>
-    <button class="tab-btn" data-tab="profile">👤 Профиль</button>
+    <button class="tab-btn active" data-tab="mine">🪩 Майн</button>
+    <button class="tab-btn" data-tab="farm">🚀 Ферма</button>
+    <button class="tab-btn" data-tab="quests">🎯 Задачи</button>
+    <button class="tab-btn" data-tab="groups">🛡️ Группы</button>
+    <button class="tab-btn" data-tab="ref">💰 Вывод</button>
+    <button class="tab-btn" data-tab="profile">🌟 Профиль</button>
   </div>
 
   <div class="panel active" id="panel-mine">
     <div class="hero-mine">
       <div class="surge-banner idle" id="surgeBanner">
         <div>
-          <div style="font-weight:800;" id="surgeTitle">⚡ Поток ядра стабилен</div>
+          <div style="font-weight:800;" id="surgeTitle">✨ Поток ядра стабилен</div>
           <div class="mono" style="font-size:10px;" id="surgeSub">Следующий выброс через 75с</div>
         </div>
-        <button class="btn-claim mono" id="claimSurgeBtn" style="display:none;">Забрать</button>
+        <button class="btn-claim mono" id="claimSurgeBtn" style="display:none;">🎁 Забрать</button>
       </div>
 
       <div class="vault-row">
@@ -1519,21 +1756,21 @@ HTML_PAGE = """<!DOCTYPE html>
           <div style="font-size:11px; font-weight:800;">🏦 Офлайн-сейф (до 8ч)</div>
           <div class="mono" style="font-size:12px; color:var(--cyan); margin-top:2px;" id="vaultAmount">0.00000000 GRAM</div>
         </div>
-        <button class="btn-claim" id="claimVaultBtn">Забрать</button>
+        <button class="btn-claim" id="claimVaultBtn">💎 Забрать</button>
       </div>
 
       <div class="mine-wrap" id="mineWrap">
         <div class="orbit-ring" id="orbitRing"></div>
         <button class="mine-btn" id="mineBtn">
-          <span style="font-size:28px;">⛏</span>
+          <span style="font-size:30px;">💎</span>
           <span class="mine-title">ДОБЫТЬ</span>
-          <span class="mine-sub mono" id="mineSub">+0.00000005</span>
+          <span class="mine-sub mono" id="mineSub">⚡ +0.00000005</span>
         </button>
       </div>
 
       <div class="boost-row">
-        <button class="boost-btn mono" id="refillBtn">⚡ Полная энергия</button>
-        <button class="boost-btn mono" id="turboBtn">🔥 Турбо x3 (20с)</button>
+        <button class="boost-btn mono" id="refillBtn">🔋 Полная энергия</button>
+        <button class="boost-btn mono" id="turboBtn">🚀 Турбо x3 (20с)</button>
       </div>
 
       <div class="card energy-card">
@@ -1546,19 +1783,19 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="panel" id="panel-farm">
     <div class="check-box" id="pendingInvoiceBox">
       <div id="pendingInvoiceText">Счёт создан. Оплатите в CryptoBot и нажмите «Проверить оплату».</div>
-      <button class="btn-gram" id="checkInvoiceBtn">Проверить оплату</button>
+      <button class="btn-gram" id="checkInvoiceBtn">✅ Проверить оплату</button>
     </div>
 
-    <div class="sec-head">📦 Кейсы за GRAM</div>
+    <div class="sec-head">🎁 Кейсы за GRAM</div>
     <div id="casesList" style="display:flex; flex-direction:column; gap:8px;"></div>
 
-    <div class="sec-head">Прокачка кликера (за GRAM)</div>
+    <div class="sec-head">⚡ Прокачка кликера (за GRAM)</div>
     <div id="clickUpgradesList" style="display:flex; flex-direction:column; gap:8px;"></div>
 
-    <div class="sec-head">Автомайнеры и серверы (за GRAM)</div>
+    <div class="sec-head">🎛️ Автомайнеры и серверы (за GRAM)</div>
     <div id="gramMinersList" style="display:flex; flex-direction:column; gap:8px;"></div>
 
-    <div class="sec-head">Серверы ускорения (за USDT)</div>
+    <div class="sec-head">🚀 Серверы ускорения (за USDT)</div>
     <div id="usdtServersList" style="display:flex; flex-direction:column; gap:8px;"></div>
   </div>
 
@@ -1567,31 +1804,31 @@ HTML_PAGE = """<!DOCTYPE html>
       <div>
         <div class="item-title" id="streakTitle">🔥 Бонус стрика (1 дн.)</div>
         <div class="item-desc">Ежедневная награда за непрерывную активность</div>
-        <div class="item-stat mono" id="streakRewardText">+0.00001500 GRAM</div>
+        <div class="item-stat mono" id="streakRewardText">💎 +0.00001500 GRAM</div>
       </div>
-      <button class="btn-claim mono" id="claimStreakBtn">Забрать</button>
+      <button class="btn-claim mono" id="claimStreakBtn">🎁 Забрать</button>
     </div>
 
     <div class="hint" id="questPeriodsInfo">Ежедневные обновляются раз в сутки (00:00 UTC). Недельные и месячные — очень сложные.</div>
-    <div class="sec-head">Ежедневные задачи (раз в день)</div>
+    <div class="sec-head">☀️ Ежедневные задачи (раз в день)</div>
     <div id="dailyQuestsList" style="display:flex; flex-direction:column; gap:8px;"></div>
 
-    <div class="sec-head">Недельные задачи (сложные)</div>
+    <div class="sec-head">🏆 Недельные задачи (сложные)</div>
     <div id="weeklyQuestsList" style="display:flex; flex-direction:column; gap:8px;"></div>
 
-    <div class="sec-head">Месячные задачи (очень сложные)</div>
+    <div class="sec-head">👑 Месячные задачи (очень сложные)</div>
     <div id="monthlyQuestsList" style="display:flex; flex-direction:column; gap:8px;"></div>
   </div>
 
   <div class="panel" id="panel-groups">
     <div class="card" id="noGroupCard">
-      <div style="font-weight:800; font-size:14px;">Объединение в группу (сообщество)</div>
+      <div style="font-weight:800; font-size:14px;">🛡️ Объединение в группу (сообщество)</div>
       <div class="hint">Создайте новую группу или вступите по ID, чтобы обмениваться <b>GRAM</b> (комиссия 5%) и <b>серверами</b> с участниками.</div>
       <input class="input" id="newGroupName" type="text" maxlength="40" placeholder="Название новой группы" />
-      <button class="btn-main" id="createGroupBtn">Создать группу</button>
+      <button class="btn-main" id="createGroupBtn">✨ Создать группу</button>
 
       <input class="input mono" id="joinGroupId" type="number" min="1" placeholder="ID существующей группы (например, 1)" />
-      <button class="btn-sec" id="joinGroupBtn">Вступить в группу по ID</button>
+      <button class="btn-sec" id="joinGroupBtn">🔗 Вступить в группу по ID</button>
     </div>
 
     <div class="card" id="hasGroupCard" style="display:none;">
@@ -1600,43 +1837,43 @@ HTML_PAGE = """<!DOCTYPE html>
         <span class="badge mono" id="groupIdBadge">ID #—</span>
       </div>
       <div class="stat-grid">
-        <div class="stat-box"><div class="stat-k">Участников</div><div class="stat-v mono" id="grpMembersCount">0</div></div>
-        <div class="stat-box"><div class="stat-k">Баланс группы</div><div class="stat-v mono" id="grpTotalBal">0.00000000</div></div>
-        <div class="stat-box"><div class="stat-k">Кликов группы</div><div class="stat-v mono" id="grpTotalTaps">0</div></div>
-        <div class="stat-box"><div class="stat-k">Ваша роль</div><div class="stat-v" id="grpRole">Участник</div></div>
+        <div class="stat-box"><div class="stat-k">👥 Участников</div><div class="stat-v mono" id="grpMembersCount">0</div></div>
+        <div class="stat-box"><div class="stat-k">💎 Баланс группы</div><div class="stat-v mono" id="grpTotalBal">0.00000000</div></div>
+        <div class="stat-box"><div class="stat-k">⚡ Кликов группы</div><div class="stat-v mono" id="grpTotalTaps">0</div></div>
+        <div class="stat-box"><div class="stat-k">👑 Ваша роль</div><div class="stat-v" id="grpRole">Участник</div></div>
       </div>
 
       <div class="item-card" style="margin-top:10px;">
         <div>
-          <div class="item-title">Цель группы недели</div>
+          <div class="item-title">🎯 Цель группы недели</div>
           <div class="item-desc">10 000 недельных кликов всех участников группы</div>
           <div class="item-stat mono" id="grpQuestProg">0 / 10000 • +0.0005 GRAM</div>
         </div>
         <button class="btn-disabled mono" id="claimGrpQuestBtn">0/10000</button>
       </div>
 
-      <button class="btn-sec" id="leaveGroupBtn">Покинуть группу</button>
+      <button class="btn-sec" id="leaveGroupBtn">🚪 Покинуть группу</button>
     </div>
 
     <div class="card" id="groupTradeCard" style="display:none;">
-      <div style="font-weight:800; font-size:14px;">Обмен GRAM и серверами внутри группы</div>
+      <div style="font-weight:800; font-size:14px;">🔄 Обмен GRAM и серверами внутри группы</div>
       <div class="hint">При переводе GRAM удерживается комиссия <b>5%</b>. Сервер передаётся целиком со своими бонусами.</div>
 
       <select class="select" id="tradeRecipientSelect"></select>
 
-      <div class="sec-head" style="margin-top:10px;">Передать GRAM (+5% комиссия)</div>
+      <div class="sec-head" style="margin-top:10px;">💎 Передать GRAM (+5% комиссия)</div>
       <input class="input mono" id="sendGramAmount" type="number" step="0.00000001" min="0.00000001" placeholder="Сколько GRAM отправить" />
-      <button class="btn-gram" style="width:100%; margin-top:7px; padding:10px; font-size:12px;" id="sendGramBtn">Отправить GRAM участнику</button>
+      <button class="btn-gram" style="width:100%; margin-top:7px; padding:10px; font-size:12px;" id="sendGramBtn">💸 Отправить GRAM участнику</button>
 
-      <div class="sec-head" style="margin-top:12px;">Передать сервер</div>
+      <div class="sec-head" style="margin-top:12px;">🖥️ Передать сервер</div>
       <select class="select" id="sendServerSelect"></select>
-      <button class="btn-usdt" style="width:100%; margin-top:7px; padding:10px; font-size:12px;" id="sendServerBtn">Передать выбранный сервер</button>
+      <button class="btn-usdt" style="width:100%; margin-top:7px; padding:10px; font-size:12px;" id="sendServerBtn">📦 Передать выбранный сервер</button>
     </div>
 
     <div class="card" id="groupMembersCard" style="display:none;">
-      <div style="font-weight:800; font-size:14px;">Недельный спринт и участники</div>
+      <div style="font-weight:800; font-size:14px;">🏅 Недельный спринт и участники</div>
       <div class="hist-list" id="groupMembersList"></div>
-      <div class="sec-head" style="margin-top:10px;">Последние передачи в группе</div>
+      <div class="sec-head" style="margin-top:10px;">📜 Последние передачи в группе</div>
       <div class="hist-list" id="groupTransfersList"><div class="hint">Обменов пока нет.</div></div>
     </div>
   </div>
@@ -1644,61 +1881,76 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="panel" id="panel-ref">
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center;">
-        <span style="font-weight:800; font-size:14px;">Рефералы</span>
+        <span style="font-weight:800; font-size:14px;">👥 Рефералы</span>
         <span class="mono" style="color:var(--cyan); font-weight:800;" id="refProgress">0 / 15</span>
       </div>
       <div class="hint">Условия вывода: <b>50 GRAM</b>, <b>15 друзей</b> и взнос <b>1 USDT</b>.</div>
       <div class="bar" style="margin-top:8px;"><div class="fill" id="refFill" style="width:0%;"></div></div>
       <div class="ref-box mono" id="refLinkBox">Загрузка ссылки...</div>
-      <button class="btn-sec" id="copyRefBtn">Скопировать реферальную ссылку</button>
+      <button class="btn-sec" id="copyRefBtn">📋 Скопировать реферальную ссылку</button>
     </div>
 
     <div class="card">
-      <div style="font-weight:800; font-size:14px;">Взнос 1 USDT для вывода</div>
+      <div style="font-weight:800; font-size:14px;">🔐 Взнос 1 USDT для вывода</div>
       <div class="hint" id="unlockStatus">Статус: <span class="warn">Не оплачен (1.00 USDT)</span></div>
-      <button class="btn-usdt" style="width:100%; margin-top:9px; padding:11px;" id="unlockWithdrawBtn">Оплатить взнос 1.00 USDT</button>
+      <button class="btn-usdt" style="width:100%; margin-top:9px; padding:11px;" id="unlockWithdrawBtn">💳 Оплатить взнос 1.00 USDT</button>
     </div>
 
     <div class="card">
-      <div style="font-weight:800; font-size:14px;">Заявка на вывод (через админа)</div>
+      <div style="font-weight:800; font-size:14px;">💸 Заявка на вывод (через админа)</div>
       <div class="hint" id="withdrawStatus">Проверка условий...</div>
       <input class="input mono" id="withdrawAmount" type="number" step="0.0000001" min="50" placeholder="Сумма GRAM (от 50)" />
       <input class="input" id="withdrawDest" type="text" placeholder="Кошелёк или @username" />
-      <button class="btn-main" id="withdrawBtn">Отправить заявку администратору</button>
+      <button class="btn-main" id="withdrawBtn">🚀 Отправить заявку администратору</button>
     </div>
   </div>
 
   <div class="panel" id="panel-profile">
     <div class="card">
-      <div style="font-weight:800; font-size:14px;">Профиль и личная статистика</div>
+      <div style="font-weight:800; font-size:14px;">🌟 Профиль и личная статистика</div>
       <div class="hint" id="profileIdLine">ID: — • Взнос 1 USDT: не оплачен</div>
       <div class="stat-grid">
-        <div class="stat-box"><div class="stat-k">Всего кликов</div><div class="stat-v mono" id="stTaps">0</div></div>
-        <div class="stat-box"><div class="stat-k">Стрик дней</div><div class="stat-v mono" id="stStreak">1 дн.</div></div>
-        <div class="stat-box"><div class="stat-k">Внесено USDT</div><div class="stat-v mono" id="stPaidUsdt">0.00 USDT</div></div>
-        <div class="stat-box"><div class="stat-k">Автомайнинг</div><div class="stat-v mono" id="stAuto">0.00000001/с</div></div>
+        <div class="stat-box"><div class="stat-k">⚡ Всего кликов</div><div class="stat-v mono" id="stTaps">0</div></div>
+        <div class="stat-box"><div class="stat-k">🔥 Стрик дней</div><div class="stat-v mono" id="stStreak">1 дн.</div></div>
+        <div class="stat-box"><div class="stat-k">💵 Внесено USDT</div><div class="stat-v mono" id="stPaidUsdt">0.00 USDT</div></div>
+        <div class="stat-box"><div class="stat-k">⚙️ Автомайнинг</div><div class="stat-v mono" id="stAuto">0.00000001/с</div></div>
       </div>
     </div>
 
     <div class="card">
-      <div style="font-weight:800; font-size:14px;">История депозитов (USDT)</div>
+      <div style="font-weight:800; font-size:14px;">💳 История депозитов (USDT)</div>
       <div class="hist-list" id="depositsHistory"><div class="hint">Депозитов пока нет.</div></div>
     </div>
 
     <div class="card">
-      <div style="font-weight:800; font-size:14px;">История выводов (GRAM)</div>
+      <div style="font-weight:800; font-size:14px;">📤 История выводов (GRAM)</div>
       <div class="hist-list" id="withdrawalsHistory"><div class="hint">Заявок на вывод пока нет.</div></div>
     </div>
 
     <div class="card">
-      <div style="font-weight:800; font-size:14px;">Общая статистика участников и топ</div>
+      <div style="font-weight:800; font-size:14px;">🌐 Общая статистика участников и топ</div>
       <div class="stat-grid">
-        <div class="stat-box"><div class="stat-k">Участников</div><div class="stat-v mono" id="glUsers">0</div></div>
-        <div class="stat-box"><div class="stat-k">Баланс всех</div><div class="stat-v mono" id="glBalance">0.00000000</div></div>
-        <div class="stat-box"><div class="stat-k">Кликов всего</div><div class="stat-v mono" id="glTaps">0</div></div>
-        <div class="stat-box"><div class="stat-k">Общий авто/с</div><div class="stat-v mono" id="glAuto">0.00000000</div></div>
+        <div class="stat-box"><div class="stat-k">👥 Участников</div><div class="stat-v mono" id="glUsers">0</div></div>
+        <div class="stat-box"><div class="stat-k">💎 Баланс всех</div><div class="stat-v mono" id="glBalance">0.00000000</div></div>
+        <div class="stat-box"><div class="stat-k">⚡ Кликов всего</div><div class="stat-v mono" id="glTaps">0</div></div>
+        <div class="stat-box"><div class="stat-k">⚙️ Общий авто/с</div><div class="stat-v mono" id="glAuto">0.00000000</div></div>
       </div>
       <div class="hist-list" id="leaderboardList" style="margin-top:10px;"><div class="hint">Загрузка рейтинга...</div></div>
+    </div>
+  </div>
+
+  <div class="roulette-modal" id="rouletteModal">
+    <div class="roulette-box">
+      <div class="roulette-head">
+        <span class="roulette-title" id="rouletteCaseTitle">🎁 Открытие кейса</span>
+        <span class="badge mono" id="rouletteStatus">КРУТИМ...</span>
+      </div>
+      <div class="roulette-stage" id="rouletteStage">
+        <div class="roulette-pointer"></div>
+        <div class="roulette-track" id="rouletteTrack"></div>
+      </div>
+      <div class="roulette-result mono" id="rouletteResult">Определяем дроп...</div>
+      <button class="btn-main" id="closeRouletteBtn" style="display:none;">✨ Забрать и продолжить</button>
     </div>
   </div>
 
@@ -1712,7 +1964,7 @@ HTML_PAGE = """<!DOCTYPE html>
     if (tgUser) {
       const fullName = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || tgUser.username || "Майнер";
       document.getElementById("userName").textContent = fullName;
-      document.getElementById("avatarFallback").textContent = fullName.trim().charAt(0).toUpperCase() || "G";
+      document.getElementById("avatarFallback").textContent = fullName.trim().charAt(0).toUpperCase() || "💎";
       if (tgUser.photo_url) {
         const img = document.getElementById("avatarImg");
         img.src = tgUser.photo_url;
@@ -1722,21 +1974,41 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     const CLICK_ITEMS = [
-      { id: "drill_mk1", title: "Ударный бур", desc: "Небольшой прирост ручного удара", bonus: "+0.00000005 к клику" },
-      { id: "overdrive_tap", title: "Микро-импульс", desc: "Точечный разгон силы клика", bonus: "+0.00000015 к клику" },
-      { id: "battery_cell", title: "Батарея ядра", desc: "Увеличивает макс. запас энергии", bonus: "+200 энергии" }
+      { id: "drill_mk1", icon: "⛏️", title: "Ударный бур", desc: "Небольшой прирост ручного удара", bonus: "+0.00000005 к клику" },
+      { id: "overdrive_tap", icon: "⚡", title: "Микро-импульс", desc: "Точечный разгон силы клика", bonus: "+0.00000015 к клику" },
+      { id: "battery_cell", icon: "🔋", title: "Батарея ядра", desc: "Увеличивает макс. запас энергии", bonus: "+200 энергии" }
     ];
 
     const GRAM_SERVER_ITEMS = [
-      { id: "mini_rig", title: "Автомайнер S1", desc: "Тихая фоновая добыча GRAM", bonus: "+0.00000001/сек" },
-      { id: "server_rack", title: "Серверная стойка", desc: "Небольшой автомайнинг + батарея", bonus: "+0.00000005/сек • +150⚡" }
+      { id: "mini_rig", icon: "🎛️", title: "Автомайнер S1", desc: "Тихая фоновая добыча GRAM", bonus: "+0.00000001/сек" },
+      { id: "server_rack", icon: "🖥️", title: "Серверная стойка", desc: "Небольшой автомайнинг + батарея", bonus: "+0.00000005/сек • +150⚡" }
     ];
 
     const USDT_SERVER_ITEMS = [
-      { id: "gpu_node", title: "GPU Node", desc: "Клик +0.00000020 • Авто +0.00000008/с • +400⚡", price: 1.0 },
-      { id: "blade_server", title: "Blade Server", desc: "Клик +0.00000100 • Авто +0.00000030/с • +800⚡", price: 3.5 },
-      { id: "datacenter_rack", title: "Datacenter Rack", desc: "Клик +0.00000400 • Авто +0.00000120/с • +2000⚡", price: 10.0 }
+      { id: "gpu_node", icon: "💠", title: "GPU Node", desc: "Клик +0.00000020 • Авто +0.00000008/с • +400⚡", price: 1.0 },
+      { id: "blade_server", icon: "🚀", title: "Blade Server", desc: "Клик +0.00000100 • Авто +0.00000030/с • +800⚡", price: 3.5 },
+      { id: "datacenter_rack", icon: "👑", title: "Datacenter Rack", desc: "Клик +0.00000400 • Авто +0.00000120/с • +2000⚡", price: 10.0 }
     ];
+
+    const CASE_ICONS = {
+      scout_crate: "🎁",
+      reactor_crate: "⚛️"
+    };
+
+    const CASE_REEL_POOLS = {
+      scout_crate: [
+        { icon: "💎", label: "+0.00006000 GRAM", rare: false },
+        { icon: "🔥", label: "Крит-дроп +0.00025000 GRAM!", rare: true },
+        { icon: "⚡", label: "Полный заряд энергии ⚡", rare: false },
+        { icon: "🔧", label: "Прошивка +0.00000002 к клику", rare: false }
+      ],
+      reactor_crate: [
+        { icon: "💎", label: "+0.00030000 GRAM", rare: false },
+        { icon: "👑", label: "Джекпот +0.00120000 GRAM!", rare: true },
+        { icon: "🖥️", label: "Модуль автомайнинга +0.00000001/с", rare: true },
+        { icon: "⚡", label: "Ядро +0.00000006 к клику", rare: false }
+      ]
+    };
 
     let state = {
       user_id: tgUser ? tgUser.id : 0,
@@ -1773,7 +2045,6 @@ HTML_PAGE = """<!DOCTYPE html>
       total_paid_usdt: 0,
       deposits: [],
       withdrawals: [],
-      storage_backend: "",
       global_stats: {
         total_users: 0, total_balance_gram: 0, total_taps_all: 0, total_auto_per_sec: 0, leaderboard: []
       }
@@ -1782,6 +2053,8 @@ HTML_PAGE = """<!DOCTYPE html>
     let botUsername = "bigstok_bot";
     let pendingTaps = 0;
     let activeInvoiceId = null;
+    let rouletteSpinning = false;
+    let pendingRouletteUser = null;
 
     document.querySelectorAll(".tab-btn").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -1838,7 +2111,7 @@ HTML_PAGE = """<!DOCTYPE html>
         card.className = `item-card ${canAfford ? "affordable" : ""}`;
         card.innerHTML = `
           <div style="flex:1; min-width:0;">
-            <div class="item-title">${item.title}<span class="badge mono">ур. ${lvl}</span></div>
+            <div class="item-title">${item.icon || "⚡"} ${item.title}<span class="badge mono">ур. ${lvl}</span></div>
             <div class="item-desc">${item.desc}</div>
             <div class="item-stat mono">${item.bonus} • ${canAfford ? '<span class="ok">Хватает GRAM</span>' : `Нужно ещё ${lack.toFixed(8)}`}</div>
             <div class="mini-prog"><div class="mini-fill" style="width:${pct.toFixed(1)}%;"></div></div>
@@ -1857,14 +2130,15 @@ HTML_PAGE = """<!DOCTYPE html>
       (state.cases || []).forEach(c => {
         const cost = Number(c.cost_gram || 0);
         const canAfford = bal >= cost;
+        const cIcon = CASE_ICONS[c.id] || "🎁";
         const card = document.createElement("div");
         card.className = `item-card ${canAfford ? "affordable" : ""}`;
         card.innerHTML = `
           <div>
-            <div class="item-title">${c.title}</div>
+            <div class="item-title">${cIcon} ${c.title}</div>
             <div class="item-desc">${c.desc}</div>
           </div>
-          <button class="btn-claim mono">${cost.toFixed(6)}<br/>Открыть</button>
+          <button class="btn-claim mono">${cost.toFixed(6)}<br/>🎰 Крутить</button>
         `;
         card.querySelector("button").addEventListener("click", () => openCase(c.id));
         cEl.appendChild(card);
@@ -1881,7 +2155,7 @@ HTML_PAGE = """<!DOCTYPE html>
         card.className = "item-card";
         card.innerHTML = `
           <div>
-            <div class="item-title">${item.title}<span class="badge mono">x${cnt}</span></div>
+            <div class="item-title">${item.icon || "🚀"} ${item.title}<span class="badge mono">x${cnt}</span></div>
             <div class="item-desc">${item.desc}</div>
           </div>
           <button class="btn-usdt mono">${item.price.toFixed(2)} USDT</button>
@@ -1895,16 +2169,17 @@ HTML_PAGE = """<!DOCTYPE html>
       const el = document.getElementById(containerId);
       el.innerHTML = "";
       items.forEach(q => {
+        const qIcon = q.period === "daily" ? "☀️" : (q.period === "weekly" ? "🏆" : "👑");
         const card = document.createElement("div");
         card.className = "item-card";
         let btnHtml = `<button class="btn-disabled mono">${q.progress}/${q.target}</button>`;
-        if (q.claimed) btnHtml = `<button class="btn-disabled mono">Получено</button>`;
-        else if (q.completed) btnHtml = `<button class="btn-claim mono" data-qid="${q.id}">+${Number(q.reward).toFixed(6)}</button>`;
+        if (q.claimed) btnHtml = `<button class="btn-disabled mono">✅ Готово</button>`;
+        else if (q.completed) btnHtml = `<button class="btn-claim mono" data-qid="${q.id}">🎁 +${Number(q.reward).toFixed(6)}</button>`;
         card.innerHTML = `
           <div>
-            <div class="item-title">${q.title}<span class="badge mono">${q.progress}/${q.target}</span></div>
+            <div class="item-title">${qIcon} ${q.title}<span class="badge mono">${q.progress}/${q.target}</span></div>
             <div class="item-desc">${q.desc}</div>
-            <div class="item-stat mono">Награда: +${Number(q.reward).toFixed(6)} GRAM</div>
+            <div class="item-stat mono">💎 Награда: +${Number(q.reward).toFixed(6)} GRAM</div>
           </div>
           ${btnHtml}
         `;
@@ -1919,19 +2194,19 @@ HTML_PAGE = """<!DOCTYPE html>
       const stBonus = Number(state.streak_bonus_gram || 0.000015);
       const stClaimed = Boolean(state.streak_reward_claimed);
       document.getElementById("streakTitle").textContent = `🔥 Бонус стрика (${streak} дн.)`;
-      document.getElementById("streakRewardText").textContent = `+${stBonus.toFixed(8)} GRAM`;
+      document.getElementById("streakRewardText").textContent = `💎 +${stBonus.toFixed(8)} GRAM`;
       const stBtn = document.getElementById("claimStreakBtn");
       if (stClaimed) {
         stBtn.className = "btn-disabled mono";
-        stBtn.textContent = "Получено";
+        stBtn.textContent = "✅ Получено";
       } else {
         stBtn.className = "btn-claim mono";
-        stBtn.textContent = "Забрать";
+        stBtn.textContent = "🎁 Забрать";
       }
 
       const pk = state.period_keys || {};
       document.getElementById("questPeriodsInfo").textContent =
-        `День: ${pk.daily || "—"} (раз в сутки) • Неделя: ${pk.weekly || "—"} • Месяц: ${pk.monthly || "—"}`;
+        `☀️ День: ${pk.daily || "—"} • 🏆 Неделя: ${pk.weekly || "—"} • 👑 Месяц: ${pk.monthly || "—"}`;
       const all = state.quests || [];
       renderQuestGroup("dailyQuestsList", all.filter(q => q.period === "daily"));
       renderQuestGroup("weeklyQuestsList", all.filter(q => q.period === "weekly"));
@@ -1958,22 +2233,22 @@ HTML_PAGE = """<!DOCTYPE html>
       tradeCard.style.display = "block";
       memCard.style.display = "block";
 
-      document.getElementById("groupTitleBox").textContent = grp.name;
+      document.getElementById("groupTitleBox").textContent = `🛡️ ${grp.name}`;
       document.getElementById("groupIdBadge").textContent = `ID #${grp.id}`;
       document.getElementById("grpMembersCount").textContent = String(grp.members_count || 0);
       document.getElementById("grpTotalBal").textContent = Number(grp.total_balance_gram || 0).toFixed(8);
       document.getElementById("grpTotalTaps").textContent = String(grp.total_taps || 0);
-      document.getElementById("grpRole").textContent = Number(grp.owner_id) === Number(state.user_id) ? "Создатель" : "Участник";
+      document.getElementById("grpRole").textContent = Number(grp.owner_id) === Number(state.user_id) ? "👑 Создатель" : "⚡ Участник";
 
       const gq = grp.group_quest || { progress: 0, target: 10000, reward: 0.0005, completed: false, claimed: false };
       document.getElementById("grpQuestProg").textContent = `${gq.progress} / ${gq.target} • +${Number(gq.reward).toFixed(4)} GRAM`;
       const gqBtn = document.getElementById("claimGrpQuestBtn");
       if (gq.claimed) {
         gqBtn.className = "btn-disabled mono";
-        gqBtn.textContent = "Получено";
+        gqBtn.textContent = "✅ Получено";
       } else if (gq.completed) {
         gqBtn.className = "btn-claim mono";
-        gqBtn.textContent = "Забрать";
+        gqBtn.textContent = "🎁 Забрать";
       } else {
         gqBtn.className = "btn-disabled mono";
         gqBtn.textContent = `${gq.progress}/${gq.target}`;
@@ -2001,14 +2276,15 @@ HTML_PAGE = """<!DOCTYPE html>
 
       const mList = document.getElementById("groupMembersList");
       mList.innerHTML = (grp.members || []).map((m, idx) => {
+        const medal = idx === 0 ? "🥇" : (idx === 1 ? "🥈" : (idx === 2 ? "🥉" : `#${idx + 1}`));
         const srvText = (m.servers || []).map(s => `${s.title} x${s.count}`).join(", ") || "серверов нет";
         return `
           <div class="hist-row">
             <div>
-              <div class="hist-title"><span class="mono" style="color:var(--amber);">#${idx + 1}</span> ${m.name} ${m.is_me ? '<span class="badge">ВЫ</span>' : ""}</div>
-              <div class="hist-sub mono">Неделя: ${Number(m.weekly_taps || 0)} тапов • ${srvText}</div>
+              <div class="hist-title"><span class="mono" style="color:var(--amber);">${medal}</span> ${m.name} ${m.is_me ? '<span class="badge">ВЫ</span>' : ""}</div>
+              <div class="hist-sub mono">⚡ Неделя: ${Number(m.weekly_taps || 0)} тапов • ${srvText}</div>
             </div>
-            <div class="mono" style="font-weight:800; text-align:right;">${Number(m.balance).toFixed(8)} GRAM</div>
+            <div class="mono" style="font-weight:800; text-align:right;">💎 ${Number(m.balance).toFixed(8)}</div>
           </div>
         `;
       }).join("");
@@ -2020,7 +2296,7 @@ HTML_PAGE = """<!DOCTYPE html>
       } else {
         tList.innerHTML = trs.map(tr => `
           <div class="hist-row">
-            <div class="hist-title">${tr.desc}</div>
+            <div class="hist-title">🔄 ${tr.desc}</div>
             <div class="hist-sub mono">${formatTs(tr.created_at)}</div>
           </div>
         `).join("");
@@ -2042,24 +2318,23 @@ HTML_PAGE = """<!DOCTYPE html>
         : `https://t.me/${botUsername}`;
 
       document.getElementById("unlockStatus").innerHTML = unlocked
-        ? `Статус: <span class="ok">Оплачен (1.00 USDT) — доступ открыт</span>`
-        : `Статус: <span class="warn">Не оплачен (нужен взнос 1.00 USDT)</span>`;
+        ? `Статус: <span class="ok">✅ Оплачен (1.00 USDT) — доступ открыт</span>`
+        : `Статус: <span class="warn">⏳ Не оплачен (нужен взнос 1.00 USDT)</span>`;
 
       const refsOk = refs >= reqRefs;
       const balOk = bal >= minW;
       document.getElementById("withdrawStatus").innerHTML =
-        `GRAM: <span class="mono ${balOk ? "ok" : "warn"}">${bal.toFixed(2)}</span>/${minW} • ` +
-        `Друзья: <span class="mono ${refsOk ? "ok" : "warn"}">${refs}</span>/${reqRefs} • ` +
-        `Взнос: <span class="${unlocked ? "ok" : "warn"}">${unlocked ? "OK" : "1 USDT"}</span>`;
+        `💎 GRAM: <span class="mono ${balOk ? "ok" : "warn"}">${bal.toFixed(2)}</span>/${minW} • ` +
+        `👥 Друзья: <span class="mono ${refsOk ? "ok" : "warn"}">${refs}</span>/${reqRefs} • ` +
+        `💳 Взнос: <span class="${unlocked ? "ok" : "warn"}">${unlocked ? "OK" : "1 USDT"}</span>`;
     }
 
     function renderProfileAndStats() {
       const uid = state.user_id || "—";
       const uname = state.username ? `@${state.username}` : "без @username";
       const unlocked = Boolean(state.withdraw_unlocked);
-      const storeLabel = state.storage_backend ? ` • База: ${state.storage_backend}` : "";
       document.getElementById("profileIdLine").innerHTML =
-        `ID: <span class="mono">${uid}</span> (${uname}) • Вывод: <span class="${unlocked ? "ok" : "warn"}">${unlocked ? "разблокирован" : "нужен 1 USDT"}</span>${storeLabel}`;
+        `🆔 ID: <span class="mono">${uid}</span> (${uname}) • Вывод: <span class="${unlocked ? "ok" : "warn"}">${unlocked ? "разблокирован" : "нужен 1 USDT"}</span>`;
 
       document.getElementById("stTaps").textContent = String(state.total_taps || 0);
       document.getElementById("stStreak").textContent = `${Number(state.streak_days || 1)} дн.`;
@@ -2073,11 +2348,11 @@ HTML_PAGE = """<!DOCTYPE html>
       } else {
         depEl.innerHTML = deps.map(d => {
           const stClass = d.status === "paid" ? "ok" : "warn";
-          const stText = d.status === "paid" ? "Оплачен" : d.status;
+          const stText = d.status === "paid" ? "✅ Оплачен" : `⏳ ${d.status}`;
           return `
             <div class="hist-row">
               <div>
-                <div class="hist-title">${d.label}</div>
+                <div class="hist-title">💳 ${d.label}</div>
                 <div class="hist-sub mono">#${d.invoice_id} • ${formatTs(d.created_at)}</div>
               </div>
               <div style="text-align:right;">
@@ -2096,13 +2371,13 @@ HTML_PAGE = """<!DOCTYPE html>
       } else {
         wdEl.innerHTML = wds.map(w => {
           let stClass = "warn";
-          let stText = "На проверке";
-          if (w.status === "approved") { stClass = "ok"; stText = "Одобрено"; }
-          else if (w.status === "rejected") { stClass = "bad"; stText = "Отклонено"; }
+          let stText = "⏳ На проверке";
+          if (w.status === "approved") { stClass = "ok"; stText = "✅ Одобрено"; }
+          else if (w.status === "rejected") { stClass = "bad"; stText = "❌ Отклонено"; }
           return `
             <div class="hist-row">
               <div>
-                <div class="hist-title mono">${Number(w.amount_gram).toFixed(6)} GRAM</div>
+                <div class="hist-title mono">💎 ${Number(w.amount_gram).toFixed(6)} GRAM</div>
                 <div class="hist-sub">${w.destination} • ${formatTs(w.created_at)}</div>
               </div>
               <div class="${stClass}">#${w.id} • ${stText}</div>
@@ -2122,16 +2397,19 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!lb.length) {
         lbEl.innerHTML = `<div class="hint">Участников пока нет.</div>`;
       } else {
-        lbEl.innerHTML = lb.map(item => `
-          <div class="leader-row ${item.is_me ? "me" : ""}">
-            <div>
-              <span class="mono" style="font-weight:800; color:var(--cyan);">#${item.rank}</span>
-              <span style="font-weight:700; margin-left:6px;">${item.name}</span>
-              ${item.is_me ? '<span class="badge">ВЫ</span>' : ""}
+        lbEl.innerHTML = lb.map(item => {
+          const rankIcon = item.rank === 1 ? "🥇" : (item.rank === 2 ? "🥈" : (item.rank === 3 ? "🥉" : `#${item.rank}`));
+          return `
+            <div class="leader-row ${item.is_me ? "me" : ""}">
+              <div>
+                <span class="mono" style="font-weight:800; color:var(--cyan);">${rankIcon}</span>
+                <span style="font-weight:700; margin-left:6px;">${item.name}</span>
+                ${item.is_me ? '<span class="badge">ВЫ</span>' : ""}
+              </div>
+              <div class="mono" style="font-weight:800;">💎 ${Number(item.balance).toFixed(8)}</div>
             </div>
-            <div class="mono" style="font-weight:800;">${Number(item.balance).toFixed(8)} GRAM</div>
-          </div>
-        `).join("");
+          `;
+        }).join("");
       }
     }
 
@@ -2149,12 +2427,12 @@ HTML_PAGE = """<!DOCTYPE html>
         btn.style.display = "inline-block";
       } else if (s.active && s.claimed) {
         banner.className = "surge-banner idle";
-        title.textContent = "⚡ Выброс собран";
+        title.textContent = "✨ Выброс собран";
         sub.textContent = `Следующий через ~${s.next_in_sec || 60}с`;
         btn.style.display = "none";
       } else {
         banner.className = "surge-banner idle";
-        title.textContent = "⚡ Мониторинг потока ядра";
+        title.textContent = "✨ Мониторинг потока ядра";
         sub.textContent = `Следующий выброс через ${s.next_in_sec || 0}с`;
         btn.style.display = "none";
       }
@@ -2169,12 +2447,12 @@ HTML_PAGE = """<!DOCTYPE html>
 
       document.getElementById("gramBalance").textContent = Number(state.balance).toFixed(8);
       document.getElementById("tapRate").textContent = turboAct ? `+${tapStr} (x3)` : `+${tapStr}`;
-      document.getElementById("autoBadge").textContent = `+${autoStr}/с`;
-      document.getElementById("mineSub").textContent = turboAct ? `🔥 +${tapStr}` : `+${tapStr}`;
+      document.getElementById("autoBadge").textContent = `⚙️ +${autoStr}/с`;
+      document.getElementById("mineSub").textContent = turboAct ? `🚀 +${tapStr}` : `⚡ +${tapStr}`;
       document.getElementById("vaultAmount").textContent = `${Number(state.offline_vault || 0).toFixed(8)} GRAM`;
       document.getElementById("energyText").textContent = `${Math.floor(state.energy)} / ${state.max_energy}`;
       document.getElementById("energyFill").style.width = `${Math.max(0, Math.min(100, (state.energy / Math.max(1, state.max_energy)) * 100))}%`;
-      document.getElementById("saveStatus").textContent = `Стрик ${streak}д • ${state.storage_backend || "DB"}`;
+      document.getElementById("saveStatus").textContent = `🔥 Стрик ${streak}д • Сеть активна`;
 
       const ring = document.getElementById("orbitRing");
       const mBtn = document.getElementById("mineBtn");
@@ -2184,10 +2462,10 @@ HTML_PAGE = """<!DOCTYPE html>
       const refCd = Number((state.boosts && state.boosts.refill_cd_left) || 0);
       const turbCd = Number((state.boosts && state.boosts.turbo_cd_left) || 0);
       const turbActLeft = Number((state.boosts && state.boosts.turbo_active_left) || 0);
-      document.getElementById("refillBtn").textContent = refCd > 0 ? `⚡ ${refCd}с` : "⚡ Полная энергия";
+      document.getElementById("refillBtn").textContent = refCd > 0 ? `🔋 ${refCd}с` : "🔋 Полная энергия";
       document.getElementById("turboBtn").textContent = turbActLeft > 0
-        ? `🔥 Активно ${turbActLeft}с`
-        : (turbCd > 0 ? `🔥 КД ${turbCd}с` : "🔥 Турбо x3 (20с)");
+        ? `🚀 Активно ${turbActLeft}с`
+        : (turbCd > 0 ? `🚀 КД ${turbCd}с` : "🚀 Турбо x3 (20с)");
 
       renderSurge();
       renderFarm();
@@ -2196,6 +2474,118 @@ HTML_PAGE = """<!DOCTYPE html>
       renderRefWithdraw();
       renderProfileAndStats();
     }
+
+    function detectDropIcon(label) {
+      if (!label) return "🎁";
+      if (label.includes("Джекпот") || label.includes("Крит")) return "👑";
+      if (label.includes("энергии")) return "⚡";
+      if (label.includes("клику") || label.includes("Ядро")) return "🔧";
+      if (label.includes("автомайнинга")) return "🖥️";
+      return "💎";
+    }
+
+    function runCaseRoulette(caseId, winLabel, caseTitle, nextUserState) {
+      const modal = document.getElementById("rouletteModal");
+      const stage = document.getElementById("rouletteStage");
+      const track = document.getElementById("rouletteTrack");
+      const titleEl = document.getElementById("rouletteCaseTitle");
+      const statusEl = document.getElementById("rouletteStatus");
+      const resultEl = document.getElementById("rouletteResult");
+      const closeBtn = document.getElementById("closeRouletteBtn");
+
+      rouletteSpinning = true;
+      pendingRouletteUser = nextUserState;
+      titleEl.textContent = `🎁 ${caseTitle || "Кейс"}`;
+      statusEl.textContent = "РАЗГОН...";
+      resultEl.textContent = "Лента набирает обороты...";
+      closeBtn.style.display = "none";
+
+      const pool = CASE_REEL_POOLS[caseId] || CASE_REEL_POOLS.scout_crate;
+      const totalCards = 36;
+      const winIndex = 29;
+      const isRareWin = winLabel.includes("Джекпот") || winLabel.includes("Крит") || winLabel.includes("автомайнинга");
+
+      const cards = [];
+      for (let i = 0; i < totalCards; i++) {
+        if (i === winIndex) {
+          cards.push({ icon: detectDropIcon(winLabel), label: winLabel, rare: isRareWin });
+        } else {
+          const rnd = pool[Math.floor(Math.random() * pool.length)];
+          cards.push(rnd);
+        }
+      }
+
+      track.style.transition = "none";
+      track.style.transform = "translate3d(0px, 0px, 0px)";
+      track.innerHTML = cards.map((c, idx) => `
+        <div class="reel-card ${c.rare ? "rare" : ""}" data-idx="${idx}">
+          <div class="reel-icon">${c.icon}</div>
+          <div class="reel-label mono">${c.label}</div>
+        </div>
+      `).join("");
+
+      modal.classList.add("open");
+
+      const cardWidth = 92;
+      const gap = 8;
+      const step = cardWidth + gap;
+      const stageCenter = stage.clientWidth / 2;
+      const jitter = Math.floor(Math.random() * 24) - 12;
+      const targetOffset = (winIndex * step) + (cardWidth / 2) - stageCenter + jitter;
+
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          track.style.transition = "transform 3.5s cubic-bezier(0.11, 0.89, 0.18, 1)";
+          track.style.transform = `translate3d(${-targetOffset}px, 0px, 0px)`;
+        });
+      });
+
+      const startTs = performance.now();
+      const durationMs = 3500;
+      let lastTickIndex = -1;
+
+      function tickLoop(now) {
+        const elapsed = now - startTs;
+        const t = Math.min(1, elapsed / durationMs);
+        const eased = 1 - Math.pow(1 - t, 3.4);
+        const curX = eased * targetOffset;
+        const centerCardIdx = Math.floor((curX + stageCenter) / step);
+
+        if (centerCardIdx !== lastTickIndex && centerCardIdx >= 0 && centerCardIdx < totalCards) {
+          lastTickIndex = centerCardIdx;
+          if (t < 0.78 && tg.HapticFeedback) {
+            tg.HapticFeedback.selectionChanged();
+          }
+          if (t > 0.65) statusEl.textContent = "ТОРМОЗИМ...";
+        }
+
+        if (t < 1) {
+          requestAnimationFrame(tickLoop);
+        } else {
+          const wonEl = track.querySelector(`.reel-card[data-idx="${winIndex}"]`);
+          if (wonEl) wonEl.classList.add("won");
+          statusEl.textContent = "ГОТОВО";
+          resultEl.textContent = `🎁 Выпало: ${winLabel}`;
+          closeBtn.style.display = "block";
+          rouletteSpinning = false;
+          if (tg.HapticFeedback) {
+            tg.HapticFeedback.notificationOccurred(isRareWin ? "success" : "warning");
+          }
+        }
+      }
+
+      requestAnimationFrame(tickLoop);
+    }
+
+    document.getElementById("closeRouletteBtn").addEventListener("click", () => {
+      if (rouletteSpinning) return;
+      document.getElementById("rouletteModal").classList.remove("open");
+      if (pendingRouletteUser) {
+        state = pendingRouletteUser;
+        pendingRouletteUser = null;
+        render();
+      }
+    });
 
     async function loadMeta() {
       try {
@@ -2209,7 +2599,7 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function loadState() {
-      if (!initData) return;
+      if (!initData || rouletteSpinning) return;
       try {
         const res = await fetch(`${API_URL}/api/state`, {
           method: "POST",
@@ -2218,7 +2608,7 @@ HTML_PAGE = """<!DOCTYPE html>
         });
         if (res.ok) {
           const srv = await res.json();
-          if (pendingTaps === 0) {
+          if (pendingTaps === 0 && !rouletteSpinning) {
             state = srv;
             render();
           }
@@ -2278,11 +2668,11 @@ HTML_PAGE = """<!DOCTYPE html>
           state.surge.next_in_sec = Math.max(0, Number(state.surge.next_in_sec || 0) - 1);
         }
       }
-      render();
+      if (!rouletteSpinning) render();
     }, 1000);
 
     setInterval(async () => {
-      if (!initData) return;
+      if (!initData || rouletteSpinning) return;
       if (pendingTaps > 0) {
         const sendCount = Math.min(pendingTaps, 12);
         pendingTaps = 0;
@@ -2292,7 +2682,7 @@ HTML_PAGE = """<!DOCTYPE html>
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ init_data: initData, taps: sendCount })
           });
-          if (res.ok) {
+          if (res.ok && !rouletteSpinning) {
             state = await res.json();
             render();
           } else if (res.status === 429) {
@@ -2358,6 +2748,7 @@ HTML_PAGE = """<!DOCTYPE html>
     });
 
     async function openCase(caseId) {
+      if (rouletteSpinning) return;
       const res = await fetch(`${API_URL}/api/open-case`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2365,10 +2756,8 @@ HTML_PAGE = """<!DOCTYPE html>
       });
       const data = await res.json();
       if (!res.ok) return tg.showAlert(data.detail || "Не удалось открыть кейс");
-      state = data.user;
-      if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
-      render();
-      tg.showAlert(`🎁 Выпало: ${data.drop_label}`);
+      const caseObj = (state.cases || []).find(c => c.id === caseId);
+      runCaseRoulette(caseId, data.drop_label, caseObj ? caseObj.title : "Кейс", data.user);
     }
 
     async function buyGramUpgrade(upgradeId) {
@@ -2609,7 +2998,7 @@ def serve_index():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "storage": "PostgreSQL" if USE_PG else "SQLite"}
+    return {"status": "ok"}
 
 
 @app.get("/api/meta")
@@ -3369,7 +3758,7 @@ async def cmd_start(message: Message):
     ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}"
     app_url = WEBAPP_URL if WEBAPP_URL.startswith("https://") else "https://example.com"
     kb = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="⛏ Открыть Gram Miner", web_app=WebAppInfo(url=app_url))]]
+        inline_keyboard=[[InlineKeyboardButton(text="💎 Открыть Gram Miner", web_app=WebAppInfo(url=app_url))]]
     )
     await message.answer(
         f"Добро пожаловать в <b>Gram Miner</b>!\n"
@@ -3388,8 +3777,8 @@ async def cmd_admin(message: Message):
     if not _is_admin(message.from_user.id):
         return
     await message.answer(
-        "🛠 <b>Админ-команды Gram Miner:</b>\n"
-        "• /stats — общая статистика и БД\n"
+        "🛠️ <b>Админ-команды Gram Miner:</b>\n"
+        "• /stats — общая статистика\n"
         "• /user &lt;id&gt; — данные игрока\n"
         "• /addbal &lt;id&gt; &lt;gram&gt; — выдать или списать GRAM\n"
         "• /setbal &lt;id&gt; &lt;gram&gt; — задать баланс GRAM\n"
@@ -3408,7 +3797,6 @@ async def cmd_stats(message: Message):
     grp_cnt = (db.fetchone("SELECT COUNT(*) FROM groups") or (0,))[0]
     await message.answer(
         f"📊 <b>Статистика проекта</b>\n"
-        f"• Хранилище: <b>{'PostgreSQL' if USE_PG else 'SQLite'}</b>\n"
         f"• Игроков: <b>{int(agg[0])}</b>\n"
         f"• Групп: <b>{int(grp_cnt)}</b>\n"
         f"• Сумма балансов: <b>{float(agg[1]):.8f} GRAM</b>\n"
