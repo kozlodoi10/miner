@@ -35,9 +35,9 @@ CRYPTO_API_BASE = (
     else "https://pay.crypt.bot/api"
 )
 
-# Уменьшенная базовая добыча и более медленное восстановление энергии
+# Сниженная добыча (особенно автомайнинг) и медленное восстановление энергии
 BASE_TAP_POWER = 0.00000005
-BASE_AUTO_PER_SEC = 0.00000005
+BASE_AUTO_PER_SEC = 0.00000001
 MAX_ENERGY_BASE = 1000
 ENERGY_REGEN_PER_SEC = 1.0
 
@@ -82,21 +82,21 @@ GRAM_MINERS = {
     "mini_rig": {
         "id": "mini_rig",
         "title": "Автомайнер S1",
-        "desc": "Тихая фоновая добыча GRAM в секунду",
-        "base_cost": 0.0001,
-        "mult": 1.85,
+        "desc": "Очень скромная фоновая добыча GRAM/сек",
+        "base_cost": 0.00012,
+        "mult": 1.9,
         "add_power": 0.0,
-        "add_auto": 0.00000005,
+        "add_auto": 0.00000001,
         "add_energy": 0,
     },
     "server_rack": {
         "id": "server_rack",
         "title": "Серверная стойка",
-        "desc": "Дополнительный автомайнинг и батарея",
-        "base_cost": 0.0004,
-        "mult": 1.95,
+        "desc": "Небольшой автомайнинг + батарея",
+        "base_cost": 0.00045,
+        "mult": 2.0,
         "add_power": 0.0,
-        "add_auto": 0.0000002,
+        "add_auto": 0.00000005,
         "add_energy": 150,
     },
 }
@@ -105,28 +105,28 @@ USDT_SERVERS = {
     "gpu_node": {
         "id": "gpu_node",
         "title": "GPU Node",
-        "desc": "Клик +0.00000025 • Авто +0.0000003/с • +400⚡",
+        "desc": "Клик +0.00000020 • Авто +0.00000008/с • +400⚡",
         "price_usdt": 1.0,
-        "add_power": 0.00000025,
-        "add_auto": 0.0000003,
+        "add_power": 0.00000020,
+        "add_auto": 0.00000008,
         "add_energy": 400,
     },
     "blade_server": {
         "id": "blade_server",
         "title": "Blade Server",
-        "desc": "Клик +0.0000012 • Авто +0.0000012/с • +800⚡",
+        "desc": "Клик +0.00000100 • Авто +0.00000030/с • +800⚡",
         "price_usdt": 3.5,
-        "add_power": 0.0000012,
-        "add_auto": 0.0000012,
+        "add_power": 0.00000100,
+        "add_auto": 0.00000030,
         "add_energy": 800,
     },
     "datacenter_rack": {
         "id": "datacenter_rack",
         "title": "Datacenter Rack",
-        "desc": "Клик +0.0000050 • Авто +0.0000050/с • +2000⚡",
+        "desc": "Клик +0.00000400 • Авто +0.00000120/с • +2000⚡",
         "price_usdt": 10.0,
-        "add_power": 0.0000050,
-        "add_auto": 0.0000050,
+        "add_power": 0.00000400,
+        "add_auto": 0.00000120,
         "add_energy": 2000,
     },
 }
@@ -174,7 +174,7 @@ QUESTS = [
     },
 ]
 
-conn = sqlite3.connect("miner_v5.db", check_same_thread=False)
+conn = sqlite3.connect("miner_v6.db", check_same_thread=False)
 cur = conn.cursor()
 cur.execute("""
 CREATE TABLE IF NOT EXISTS users (
@@ -184,7 +184,7 @@ CREATE TABLE IF NOT EXISTS users (
     energy REAL DEFAULT 1000.0,
     max_energy INTEGER DEFAULT 1000,
     tap_power REAL DEFAULT 0.00000005,
-    auto_per_sec REAL DEFAULT 0.00000005,
+    auto_per_sec REAL DEFAULT 0.00000001,
     total_taps INTEGER DEFAULT 0,
     referrals_count INTEGER DEFAULT 0,
     referred_by INTEGER,
@@ -192,6 +192,7 @@ CREATE TABLE IF NOT EXISTS users (
     levels_json TEXT DEFAULT '{}',
     upgrades_json TEXT DEFAULT '{}',
     claimed_quests_json TEXT DEFAULT '[]',
+    created_at REAL,
     last_update REAL
 )
 """)
@@ -201,6 +202,7 @@ CREATE TABLE IF NOT EXISTS invoices (
     user_id INTEGER NOT NULL,
     kind TEXT NOT NULL,
     item_id TEXT NOT NULL,
+    label TEXT DEFAULT '',
     amount_usdt REAL NOT NULL,
     status TEXT DEFAULT 'active',
     fulfilled INTEGER DEFAULT 0,
@@ -243,6 +245,93 @@ def is_quest_completed(quest: dict, user_row: tuple) -> bool:
     return False
 
 
+def get_user_history(user_id: int) -> dict:
+    cur.execute(
+        """SELECT invoice_id, kind, item_id, label, amount_usdt, status, created_at
+           FROM invoices WHERE user_id = ? ORDER BY created_at DESC LIMIT 25""",
+        (user_id,),
+    )
+    inv_rows = cur.fetchall()
+    deposits = []
+    total_paid_usdt = 0.0
+    for r in inv_rows:
+        amt = float(r[4] or 0.0)
+        st = str(r[5] or "active")
+        if st == "paid":
+            total_paid_usdt = round(total_paid_usdt + amt, 4)
+        deposits.append(
+            {
+                "invoice_id": str(r[0]),
+                "kind": str(r[1]),
+                "label": str(r[3] or r[2]),
+                "amount_usdt": amt,
+                "status": st,
+                "created_at": float(r[6] or 0.0),
+            }
+        )
+
+    cur.execute(
+        """SELECT id, amount_gram, destination, status, created_at
+           FROM withdrawals WHERE user_id = ? ORDER BY id DESC LIMIT 25""",
+        (user_id,),
+    )
+    wd_rows = cur.fetchall()
+    withdrawals = [
+        {
+            "id": int(r[0]),
+            "amount_gram": round(float(r[1] or 0.0), 8),
+            "destination": str(r[2] or ""),
+            "status": str(r[3] or "pending"),
+            "created_at": float(r[4] or 0.0),
+        }
+        for r in wd_rows
+    ]
+
+    return {
+        "total_paid_usdt": total_paid_usdt,
+        "deposits": deposits,
+        "withdrawals": withdrawals,
+    }
+
+
+def get_global_stats(current_user_id: int) -> dict:
+    cur.execute(
+        """SELECT COUNT(*), COALESCE(SUM(balance), 0.0),
+                  COALESCE(SUM(total_taps), 0), COALESCE(SUM(auto_per_sec), 0.0)
+           FROM users"""
+    )
+    agg = cur.fetchone() or (0, 0.0, 0, 0.0)
+
+    cur.execute(
+        """SELECT user_id, username, balance, total_taps
+           FROM users ORDER BY balance DESC LIMIT 15"""
+    )
+    top_rows = cur.fetchall()
+    leaderboard = []
+    for idx, r in enumerate(top_rows, start=1):
+        uid = int(r[0])
+        uname = (r[1] or "").strip()
+        disp = f"@{uname}" if uname else f"Игрок #{uid}"
+        leaderboard.append(
+            {
+                "rank": idx,
+                "user_id": uid,
+                "name": disp,
+                "balance": round(float(r[2] or 0.0), 8),
+                "total_taps": int(r[3] or 0),
+                "is_me": uid == int(current_user_id),
+            }
+        )
+
+    return {
+        "total_users": int(agg[0] or 0),
+        "total_balance_gram": round(float(agg[1] or 0.0), 8),
+        "total_taps_all": int(agg[2] or 0),
+        "total_auto_per_sec": round(float(agg[3] or 0.0), 8),
+        "leaderboard": leaderboard,
+    }
+
+
 def get_user_dict(user_id: int):
     cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
     r = cur.fetchone()
@@ -283,9 +372,12 @@ def get_user_dict(user_id: int):
             }
         )
 
+    history = get_user_history(user_id)
+    global_stats = get_global_stats(user_id)
+
     return {
         "user_id": r[0],
-        "username": r[1],
+        "username": r[1] or "",
         "balance": round(float(r[2]), 10),
         "energy": int(r[3]),
         "max_energy": int(r[4]),
@@ -301,6 +393,11 @@ def get_user_dict(user_id: int):
         "gram_costs": gram_costs,
         "upgrades": upgrades,
         "quests": quests_state,
+        "created_at": float(r[14] or time.time()),
+        "total_paid_usdt": history["total_paid_usdt"],
+        "deposits": history["deposits"],
+        "withdrawals": history["withdrawals"],
+        "global_stats": global_stats,
     }
 
 
@@ -314,8 +411,8 @@ def sync_user(user_id: int, username: str = ""):
                    user_id, username, balance, energy, max_energy,
                    tap_power, auto_per_sec, total_taps, referrals_count,
                    referred_by, withdraw_unlocked, levels_json, upgrades_json,
-                   claimed_quests_json, last_update
-               ) VALUES (?, ?, 0.0, ?, ?, ?, ?, 0, 0, NULL, 0, '{}', '{}', '[]', ?)""",
+                   claimed_quests_json, created_at, last_update
+               ) VALUES (?, ?, 0.0, ?, ?, ?, ?, 0, 0, NULL, 0, '{}', '{}', '[]', ?, ?)""",
             (
                 user_id,
                 username,
@@ -323,6 +420,7 @@ def sync_user(user_id: int, username: str = ""):
                 MAX_ENERGY_BASE,
                 BASE_TAP_POWER,
                 BASE_AUTO_PER_SEC,
+                now,
                 now,
             ),
         )
@@ -333,7 +431,7 @@ def sync_user(user_id: int, username: str = ""):
     energy = float(row[3])
     max_energy = int(row[4])
     auto_per_sec = float(row[6])
-    last_update = float(row[14] or now)
+    last_update = float(row[15] or now)
     elapsed = max(0.0, now - last_update)
 
     new_energy = min(float(max_energy), energy + elapsed * ENERGY_REGEN_PER_SEC)
@@ -511,7 +609,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <style>
     :root {
       --bg: #050811;
-      --surface: rgba(15, 23, 42, 0.82);
+      --surface: rgba(15, 23, 42, 0.84);
       --border: rgba(148, 163, 184, 0.14);
       --border-hi: rgba(56, 189, 248, 0.42);
       --cyan: #38bdf8;
@@ -519,6 +617,7 @@ HTML_PAGE = """<!DOCTYPE html>
       --emerald: #34d399;
       --usdt: #26a17b;
       --amber: #fbbf24;
+      --rose: #fb7185;
       --text: #f8fafc;
       --muted: #94a3b8;
       --num: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -535,13 +634,13 @@ HTML_PAGE = """<!DOCTYPE html>
       color: var(--text);
       display: flex;
       flex-direction: column;
-      padding: 12px 12px 24px;
+      padding: 12px 12px 26px;
       gap: 10px;
       user-select: none;
     }
     .mono { font-family: var(--num); font-variant-numeric: tabular-nums; }
     .header-card {
-      background: linear-gradient(160deg, rgba(20, 30, 54, 0.92), rgba(9, 14, 26, 0.96));
+      background: linear-gradient(160deg, rgba(20, 30, 54, 0.94), rgba(9, 14, 26, 0.97));
       border: 1px solid var(--border);
       border-radius: 20px;
       padding: 13px 15px;
@@ -549,8 +648,8 @@ HTML_PAGE = """<!DOCTYPE html>
     .header-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .profile-box { display: flex; align-items: center; gap: 10px; min-width: 0; }
     .avatar-wrap {
-      width: 36px; height: 36px; border-radius: 50%;
-      border: 1.5px solid rgba(125, 211, 252, 0.6);
+      width: 38px; height: 38px; border-radius: 50%;
+      border: 1.5px solid rgba(125, 211, 252, 0.65);
       background: linear-gradient(135deg, #1e3a8a, #0f172a);
       display: flex; align-items: center; justify-content: center;
       font-weight: 800; font-size: 14px; color: #e0f2fe;
@@ -559,7 +658,7 @@ HTML_PAGE = """<!DOCTYPE html>
     .avatar-wrap img { width: 100%; height: 100%; object-fit: cover; display: none; }
     .user-meta { display: flex; flex-direction: column; min-width: 0; }
     .user-name { font-size: 13px; font-weight: 800; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .brand { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; font-weight: 800; letter-spacing: 0.08em; color: var(--muted); margin-top: 1px; }
+    .brand { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); margin-top: 2px; }
     .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
     .auto-pill { font-size: 10px; font-weight: 700; color: #a5f3fc; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.28); padding: 4px 8px; border-radius: 999px; white-space: nowrap; }
 
@@ -572,8 +671,8 @@ HTML_PAGE = """<!DOCTYPE html>
 
     .tabs {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 4px;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 3px;
       background: rgba(11, 17, 32, 0.92);
       padding: 4px;
       border-radius: 15px;
@@ -583,10 +682,10 @@ HTML_PAGE = """<!DOCTYPE html>
       border: 1px solid transparent;
       background: transparent;
       color: var(--muted);
-      padding: 9px 4px;
+      padding: 8px 2px;
       border-radius: 11px;
       font-weight: 700;
-      font-size: 11px;
+      font-size: 10px;
       cursor: pointer;
     }
     .tab-btn.active { background: #1e293b; color: var(--text); border-color: var(--border-hi); }
@@ -644,7 +743,28 @@ HTML_PAGE = """<!DOCTYPE html>
     .hint { font-size: 11px; color: var(--muted); margin-top: 5px; line-height: 1.4; }
     .ok { color: var(--emerald); font-weight: 700; }
     .warn { color: var(--amber); font-weight: 700; }
+    .bad { color: var(--rose); font-weight: 700; }
     .check-box { display: none; flex-direction: column; gap: 8px; background: rgba(38, 161, 123, 0.14); border: 1px solid rgba(52, 211, 153, 0.35); border-radius: 14px; padding: 11px; font-size: 12px; }
+
+    .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+    .stat-box { background: rgba(2, 6, 23, 0.55); border: 1px solid var(--border); border-radius: 12px; padding: 9px 10px; }
+    .stat-k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .stat-v { font-size: 12px; font-weight: 800; margin-top: 3px; color: #f1f5f9; }
+
+    .hist-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; max-height: 220px; overflow-y: auto; }
+    .hist-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      background: rgba(2, 6, 23, 0.52); border: 1px solid rgba(148, 163, 184, 0.1);
+      border-radius: 12px; padding: 9px 11px; font-size: 11px;
+    }
+    .hist-title { font-weight: 700; color: #e2e8f0; }
+    .hist-sub { font-size: 10px; color: var(--muted); margin-top: 2px; }
+    .leader-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      background: rgba(2, 6, 23, 0.52); border: 1px solid var(--border);
+      border-radius: 12px; padding: 9px 11px; font-size: 11px;
+    }
+    .leader-row.me { border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.1); }
   </style>
 </head>
 <body>
@@ -657,10 +777,10 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
         <div class="user-meta">
           <span class="user-name" id="userName">Майнер</span>
-          <span class="brand"><span class="dot"></span><span>GRAM MINER • 1/С ЭНЕРГИЯ</span></span>
+          <span class="brand"><span class="dot"></span><span id="saveStatus">Аккаунт сохранён • авто 0.00000001/с</span></span>
         </div>
       </div>
-      <div class="auto-pill mono" id="autoBadge">+0.0000001/с</div>
+      <div class="auto-pill mono" id="autoBadge">+0.00000001/с</div>
     </div>
     <div class="bal-row mono"><span id="gramBalance">0.00000000</span><span class="bal-unit">GRAM</span></div>
     <div class="metrics">
@@ -672,8 +792,9 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="tabs">
     <button class="tab-btn active" data-tab="mine">⛏ Майн</button>
     <button class="tab-btn" data-tab="farm">🖥 Ферма</button>
-    <button class="tab-btn" data-tab="quests">📋 Задания</button>
+    <button class="tab-btn" data-tab="quests">📋 Задачи</button>
     <button class="tab-btn" data-tab="ref">💸 Вывод</button>
+    <button class="tab-btn" data-tab="profile">👤 Профиль</button>
   </div>
 
   <div class="panel active" id="panel-mine">
@@ -709,7 +830,7 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <div class="panel" id="panel-quests">
-    <div class="sec-head">Задания с небольшими наградами в GRAM</div>
+    <div class="sec-head">Задания с наградами в GRAM</div>
     <div id="questsList" style="display:flex; flex-direction:column; gap:8px;"></div>
   </div>
 
@@ -740,13 +861,46 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="panel" id="panel-profile">
+    <div class="card">
+      <div style="font-weight:800; font-size:14px;">Профиль и личная статистика</div>
+      <div class="hint" id="profileIdLine">ID: — • Взнос 1 USDT: не оплачен</div>
+      <div class="stat-grid">
+        <div class="stat-box"><div class="stat-k">Всего кликов</div><div class="stat-v mono" id="stTaps">0</div></div>
+        <div class="stat-box"><div class="stat-k">Внесено USDT</div><div class="stat-v mono" id="stPaidUsdt">0.00 USDT</div></div>
+        <div class="stat-box"><div class="stat-k">Автомайнинг</div><div class="stat-v mono" id="stAuto">0.00000001/с</div></div>
+        <div class="stat-box"><div class="stat-k">Приглашено</div><div class="stat-v mono" id="stRefs">0</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:800; font-size:14px;">История депозитов (USDT)</div>
+      <div class="hist-list" id="depositsHistory"><div class="hint">Депозитов пока нет.</div></div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:800; font-size:14px;">История выводов (GRAM)</div>
+      <div class="hist-list" id="withdrawalsHistory"><div class="hint">Заявок на вывод пока нет.</div></div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:800; font-size:14px;">Общая статистика участников и топ</div>
+      <div class="stat-grid">
+        <div class="stat-box"><div class="stat-k">Участников</div><div class="stat-v mono" id="glUsers">0</div></div>
+        <div class="stat-box"><div class="stat-k">Баланс всех</div><div class="stat-v mono" id="glBalance">0.00000000</div></div>
+        <div class="stat-box"><div class="stat-k">Кликов всего</div><div class="stat-v mono" id="glTaps">0</div></div>
+        <div class="stat-box"><div class="stat-k">Общий авто/с</div><div class="stat-v mono" id="glAuto">0.00000000</div></div>
+      </div>
+      <div class="hist-list" id="leaderboardList" style="margin-top:10px;"><div class="hint">Загрузка рейтинга...</div></div>
+    </div>
+  </div>
+
   <script>
     const tg = window.Telegram.WebApp;
     tg.expand();
     const API_URL = window.location.origin;
     const initData = tg.initData || "";
 
-    // Заполняем аватарку и имя игрока из данных Telegram WebApp
     const tgUser = (tg.initDataUnsafe && tg.initDataUnsafe.user) || null;
     if (tgUser) {
       const fullName = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || tgUser.username || "Майнер";
@@ -767,23 +921,25 @@ HTML_PAGE = """<!DOCTYPE html>
     ];
 
     const GRAM_SERVER_ITEMS = [
-      { id: "mini_rig", title: "Автомайнер S1", desc: "Тихая фоновая добыча", bonus: "+0.00000005/сек" },
-      { id: "server_rack", title: "Серверная стойка", desc: "Автомайнинг + батарея", bonus: "+0.00000020/сек • +150⚡" }
+      { id: "mini_rig", title: "Автомайнер S1", desc: "Тихая фоновая добыча GRAM", bonus: "+0.00000001/сек" },
+      { id: "server_rack", title: "Серверная стойка", desc: "Небольшой автомайнинг + батарея", bonus: "+0.00000005/сек • +150⚡" }
     ];
 
     const USDT_SERVER_ITEMS = [
-      { id: "gpu_node", title: "GPU Node", desc: "Клик +0.00000025 • Авто +0.0000003/с • +400⚡", price: 1.0 },
-      { id: "blade_server", title: "Blade Server", desc: "Клик +0.0000012 • Авто +0.0000012/с • +800⚡", price: 3.5 },
-      { id: "datacenter_rack", title: "Datacenter Rack", desc: "Клик +0.0000050 • Авто +0.0000050/с • +2000⚡", price: 10.0 }
+      { id: "gpu_node", title: "GPU Node", desc: "Клик +0.00000020 • Авто +0.00000008/с • +400⚡", price: 1.0 },
+      { id: "blade_server", title: "Blade Server", desc: "Клик +0.00000100 • Авто +0.00000030/с • +800⚡", price: 3.5 },
+      { id: "datacenter_rack", title: "Datacenter Rack", desc: "Клик +0.00000400 • Авто +0.00000120/с • +2000⚡", price: 10.0 }
     ];
 
     let state = {
-      user_id: 0,
+      user_id: tgUser ? tgUser.id : 0,
+      username: tgUser ? (tgUser.username || "") : "",
       balance: 0.0,
       energy: 1000,
       max_energy: 1000,
       tap_power: 0.00000005,
-      auto_per_sec: 0.00000005,
+      auto_per_sec: 0.00000001,
+      total_taps: 0,
       referrals_count: 0,
       required_referrals: 15,
       min_withdraw: 50,
@@ -792,7 +948,17 @@ HTML_PAGE = """<!DOCTYPE html>
       levels: {},
       gram_costs: {},
       upgrades: {},
-      quests: []
+      quests: [],
+      total_paid_usdt: 0,
+      deposits: [],
+      withdrawals: [],
+      global_stats: {
+        total_users: 0,
+        total_balance_gram: 0,
+        total_taps_all: 0,
+        total_auto_per_sec: 0,
+        leaderboard: []
+      }
     };
 
     let botUsername = "bigstok_bot";
@@ -805,8 +971,15 @@ HTML_PAGE = """<!DOCTYPE html>
         document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
         btn.classList.add("active");
         document.getElementById(`panel-${btn.dataset.tab}`).classList.add("active");
+        if (btn.dataset.tab === "profile") loadState();
       });
     });
+
+    function formatTs(ts) {
+      if (!ts) return "";
+      const d = new Date(ts * 1000);
+      return d.toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    }
 
     function spawnRipple() {
       const wrap = document.getElementById("mineWrap");
@@ -872,16 +1045,12 @@ HTML_PAGE = """<!DOCTYPE html>
     function renderQuests() {
       const qEl = document.getElementById("questsList");
       qEl.innerHTML = "";
-      const quests = state.quests || [];
-      quests.forEach(q => {
+      (state.quests || []).forEach(q => {
         const card = document.createElement("div");
         card.className = "item-card";
         let btnHtml = `<button class="btn-disabled mono">${q.progress}/${q.target}</button>`;
-        if (q.claimed) {
-          btnHtml = `<button class="btn-disabled mono">Получено</button>`;
-        } else if (q.completed) {
-          btnHtml = `<button class="btn-claim mono" data-qid="${q.id}">+${Number(q.reward).toFixed(5)}</button>`;
-        }
+        if (q.claimed) btnHtml = `<button class="btn-disabled mono">Получено</button>`;
+        else if (q.completed) btnHtml = `<button class="btn-claim mono" data-qid="${q.id}">+${Number(q.reward).toFixed(5)}</button>`;
         card.innerHTML = `
           <div>
             <div class="item-title">${q.title}<span class="badge mono">${q.progress}/${q.target}</span></div>
@@ -922,6 +1091,87 @@ HTML_PAGE = """<!DOCTYPE html>
         `Взнос: <span class="${unlocked ? "ok" : "warn"}">${unlocked ? "OK" : "1 USDT"}</span>`;
     }
 
+    function renderProfileAndStats() {
+      const uid = state.user_id || "—";
+      const uname = state.username ? `@${state.username}` : "без @username";
+      const unlocked = Boolean(state.withdraw_unlocked);
+      document.getElementById("profileIdLine").innerHTML =
+        `ID: <span class="mono">${uid}</span> (${uname}) • Вывод: <span class="${unlocked ? "ok" : "warn"}">${unlocked ? "разблокирован" : "нужен 1 USDT"}</span>`;
+
+      document.getElementById("stTaps").textContent = String(state.total_taps || 0);
+      document.getElementById("stPaidUsdt").textContent = `${Number(state.total_paid_usdt || 0).toFixed(2)} USDT`;
+      document.getElementById("stAuto").textContent = `${Number(state.auto_per_sec || 0).toFixed(8)}/с`;
+      document.getElementById("stRefs").textContent = String(state.referrals_count || 0);
+
+      const depEl = document.getElementById("depositsHistory");
+      const deps = state.deposits || [];
+      if (!deps.length) {
+        depEl.innerHTML = `<div class="hint">Депозитов пока нет.</div>`;
+      } else {
+        depEl.innerHTML = deps.map(d => {
+          const stClass = d.status === "paid" ? "ok" : "warn";
+          const stText = d.status === "paid" ? "Оплачен" : d.status;
+          return `
+            <div class="hist-row">
+              <div>
+                <div class="hist-title">${d.label}</div>
+                <div class="hist-sub mono">#${d.invoice_id} • ${formatTs(d.created_at)}</div>
+              </div>
+              <div style="text-align:right;">
+                <div class="mono" style="font-weight:800;">${Number(d.amount_usdt).toFixed(2)} USDT</div>
+                <div class="${stClass}">${stText}</div>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      const wdEl = document.getElementById("withdrawalsHistory");
+      const wds = state.withdrawals || [];
+      if (!wds.length) {
+        wdEl.innerHTML = `<div class="hint">Заявок на вывод пока нет.</div>`;
+      } else {
+        wdEl.innerHTML = wds.map(w => {
+          let stClass = "warn";
+          let stText = "На проверке";
+          if (w.status === "approved") { stClass = "ok"; stText = "Одобрено"; }
+          else if (w.status === "rejected") { stClass = "bad"; stText = "Отклонено"; }
+          return `
+            <div class="hist-row">
+              <div>
+                <div class="hist-title mono">${Number(w.amount_gram).toFixed(6)} GRAM</div>
+                <div class="hist-sub">${w.destination} • ${formatTs(w.created_at)}</div>
+              </div>
+              <div class="${stClass}">#${w.id} • ${stText}</div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      const gl = state.global_stats || {};
+      document.getElementById("glUsers").textContent = String(gl.total_users || 0);
+      document.getElementById("glBalance").textContent = Number(gl.total_balance_gram || 0).toFixed(8);
+      document.getElementById("glTaps").textContent = String(gl.total_taps_all || 0);
+      document.getElementById("glAuto").textContent = `${Number(gl.total_auto_per_sec || 0).toFixed(8)}/с`;
+
+      const lbEl = document.getElementById("leaderboardList");
+      const lb = gl.leaderboard || [];
+      if (!lb.length) {
+        lbEl.innerHTML = `<div class="hint">Участников пока нет.</div>`;
+      } else {
+        lbEl.innerHTML = lb.map(item => `
+          <div class="leader-row ${item.is_me ? "me" : ""}">
+            <div>
+              <span class="mono" style="font-weight:800; color:var(--cyan);">#${item.rank}</span>
+              <span style="font-weight:700; margin-left:6px;">${item.name}</span>
+              ${item.is_me ? '<span class="badge">ВЫ</span>' : ""}
+            </div>
+            <div class="mono" style="font-weight:800;">${Number(item.balance).toFixed(8)} GRAM</div>
+          </div>
+        `).join("");
+      }
+    }
+
     function render() {
       const tapStr = Number(state.tap_power).toFixed(8);
       const autoStr = Number(state.auto_per_sec).toFixed(8);
@@ -934,6 +1184,7 @@ HTML_PAGE = """<!DOCTYPE html>
       renderFarm();
       renderQuests();
       renderRefWithdraw();
+      renderProfileAndStats();
     }
 
     async function loadMeta() {
@@ -961,8 +1212,11 @@ HTML_PAGE = """<!DOCTYPE html>
             state = srv;
             render();
           }
+          document.getElementById("saveStatus").textContent = "Аккаунт сохранён в базе";
         }
-      } catch (e) {}
+      } catch (e) {
+        document.getElementById("saveStatus").textContent = "Оффлайн-режим (синхронизируем...)";
+      }
     }
 
     const mineBtn = document.getElementById("mineBtn");
@@ -988,7 +1242,6 @@ HTML_PAGE = """<!DOCTYPE html>
       render();
     });
 
-    // Восстановление энергии — 1 ед./сек и пассивный автомайнинг
     setInterval(() => {
       state.balance = Number(state.balance) + Number(state.auto_per_sec || 0);
       state.energy = Math.min(state.max_energy, state.energy + 1);
@@ -1009,6 +1262,7 @@ HTML_PAGE = """<!DOCTYPE html>
           if (res.ok) {
             state = await res.json();
             render();
+            document.getElementById("saveStatus").textContent = "Прогресс сохранён";
           }
         } catch (e) {}
       } else {
@@ -1062,6 +1316,7 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("pendingInvoiceText").textContent =
         `Счёт #${activeInvoiceId} на ${data.amount_usdt} USDT создан. Оплатите и нажмите «Проверить оплату».`;
       openPayUrl(data.bot_invoice_url || data.pay_url);
+      await loadState();
     }
 
     document.getElementById("unlockWithdrawBtn").addEventListener("click", async () => {
@@ -1076,10 +1331,12 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("panel-farm").classList.remove("active");
       document.getElementById("panel-mine").classList.remove("active");
       document.getElementById("panel-quests").classList.remove("active");
+      document.getElementById("panel-profile").classList.remove("active");
       document.getElementById("panel-ref").classList.add("active");
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === "ref"));
       tg.showAlert(`Счёт #${activeInvoiceId} на 1.00 USDT создан. Оплатите в CryptoBot и проверьте статус.`);
       openPayUrl(data.bot_invoice_url || data.pay_url);
+      await loadState();
     });
 
     document.getElementById("checkInvoiceBtn").addEventListener("click", async () => {
@@ -1099,6 +1356,7 @@ HTML_PAGE = """<!DOCTYPE html>
         render();
         tg.showAlert("Оплата подтверждена!");
       } else {
+        await loadState();
         tg.showAlert(`Статус: ${data.status}`);
       }
     });
@@ -1355,9 +1613,9 @@ async def api_create_server_invoice(payload: CreateServerInvoicePayload):
     )
     invoice_id = str(inv["invoice_id"])
     cur.execute(
-        """INSERT OR REPLACE INTO invoices (invoice_id, user_id, kind, item_id, amount_usdt, status, fulfilled, created_at)
-           VALUES (?, ?, 'server_upgrade', ?, ?, ?, 0, ?)""",
-        (invoice_id, uid, up["id"], amount, inv.get("status", "active"), time.time()),
+        """INSERT OR REPLACE INTO invoices (invoice_id, user_id, kind, item_id, label, amount_usdt, status, fulfilled, created_at)
+           VALUES (?, ?, 'server_upgrade', ?, ?, ?, ?, 0, ?)""",
+        (invoice_id, uid, up["id"], f"Сервер: {up['title']}", amount, inv.get("status", "active"), time.time()),
     )
     conn.commit()
 
@@ -1387,8 +1645,8 @@ async def api_create_unlock_invoice(payload: AuthPayload):
     )
     invoice_id = str(inv["invoice_id"])
     cur.execute(
-        """INSERT OR REPLACE INTO invoices (invoice_id, user_id, kind, item_id, amount_usdt, status, fulfilled, created_at)
-           VALUES (?, ?, 'withdraw_unlock', 'unlock_1usdt', ?, ?, 0, ?)""",
+        """INSERT OR REPLACE INTO invoices (invoice_id, user_id, kind, item_id, label, amount_usdt, status, fulfilled, created_at)
+           VALUES (?, ?, 'withdraw_unlock', 'unlock_1usdt', 'Взнос на вывод (1 USDT)', ?, ?, 0, ?)""",
         (invoice_id, uid, WITHDRAW_ENTRY_USDT, inv.get("status", "active"), time.time()),
     )
     conn.commit()
@@ -1426,6 +1684,8 @@ async def api_check_invoice(payload: CheckInvoicePayload):
         apply_paid_invoice(str(payload.invoice_id))
         return {"paid": True, "status": "paid", "user": get_user_dict(uid)}
 
+    cur.execute("UPDATE invoices SET status = ? WHERE invoice_id = ?", (str(status), str(payload.invoice_id)))
+    conn.commit()
     return {"paid": False, "status": status}
 
 
