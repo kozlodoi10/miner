@@ -10,6 +10,7 @@ import random
 import sqlite3
 import time
 from urllib.parse import parse_qsl
+import uuid
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
@@ -55,6 +56,36 @@ CRYPTO_API_BASE = (
     if CRYPTO_TESTNET
     else "https://pay.crypt.bot/api"
 )
+
+GRAM_PAY_ASSET = os.getenv("GRAM_PAY_ASSET", "USDT").strip().upper()
+_gram_rate_raw = os.getenv("GRAM_TO_PAY_ASSET_RATE", "1.0").strip().replace(",", ".")
+try:
+    GRAM_TO_PAY_ASSET_RATE = max(1e-9, float(_gram_rate_raw))
+except ValueError:
+    GRAM_TO_PAY_ASSET_RATE = 1.0
+
+PAYOUT_ASSET = os.getenv("PAYOUT_ASSET", "USDT").strip().upper()
+_payout_rate_raw = os.getenv("GRAM_TO_PAYOUT_RATE", "0").strip().replace(",", ".")
+try:
+    GRAM_TO_PAYOUT_RATE = max(0.0, float(_payout_rate_raw))
+except ValueError:
+    GRAM_TO_PAYOUT_RATE = 0.0
+
+TON_SENDER_MNEMONIC = os.getenv("TON_SENDER_MNEMONIC", "").strip()
+TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
+TONAPI_BASE = os.getenv("TONAPI_BASE", "https://tonapi.io").strip().rstrip("/")
+_ton_rate_raw = os.getenv("GRAM_TO_TON_RATE", "0").strip().replace(",", ".")
+try:
+    GRAM_TO_TON_RATE = max(0.0, float(_ton_rate_raw))
+except ValueError:
+    GRAM_TO_TON_RATE = 0.0
+
+RATE_REFRESH_INTERVAL_SEC = 60
+_live_rates_cache: dict = {
+    "usdt_usd": 0.9988,
+    "gram_usdt": GRAM_TO_PAY_ASSET_RATE,
+    "updated_at": 0.0,
+}
 
 BASE_TAP_POWER = 0.00000005
 BASE_AUTO_PER_SEC = 0.00000001
@@ -378,6 +409,16 @@ def compute_heat_state(heat_val: float, last_ts: float, now_ts: float) -> tuple[
     return round(cooled, 2), mult
 
 
+def _fmt_crypto_amount(val: float) -> str:
+    return f"{max(0.000001, round(val, 6)):.6f}".rstrip("0").rstrip(".")
+
+
+def get_effective_gram_to_usdt_rate() -> float:
+    base_rate = float(_live_rates_cache.get("gram_usdt") or GRAM_TO_PAY_ASSET_RATE)
+    usdt_usd = float(_live_rates_cache.get("usdt_usd") or 1.0)
+    return round(base_rate / max(1e-9, usdt_usd), 8)
+
+
 class DBAdapter:
     def __init__(self):
         if USE_PG:
@@ -469,6 +510,25 @@ class DBAdapter:
             """INSERT INTO withdrawals (user_id, amount_gram, destination, status, created_at)
                VALUES (?, ?, ?, 'pending', ?)""",
             (user_id, amount_gram, destination, created_at),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def insert_gram_deposit(self, user_id: int, amount_gram: float, tx_hash: str, created_at: float) -> int:
+        self._ensure_conn()
+        if USE_PG:
+            with self.conn.cursor() as c:
+                c.execute(
+                    """INSERT INTO gram_deposits (user_id, amount_gram, tx_hash, status, created_at)
+                       VALUES (%s, %s, %s, 'pending', %s) RETURNING id""",
+                    (user_id, amount_gram, tx_hash, created_at),
+                )
+                return int(c.fetchone()[0])
+        cur = self.conn.cursor()
+        cur.execute(
+            """INSERT INTO gram_deposits (user_id, amount_gram, tx_hash, status, created_at)
+               VALUES (?, ?, ?, 'pending', ?)""",
+            (user_id, amount_gram, tx_hash, created_at),
         )
         self.conn.commit()
         return int(cur.lastrowid)
@@ -634,6 +694,17 @@ class DBAdapter:
             amount_usdt {flt} NOT NULL,
             status TEXT DEFAULT 'active',
             fulfilled INTEGER DEFAULT 0,
+            created_at {flt}
+        )
+        """)
+
+        self.execute(f"""
+        CREATE TABLE IF NOT EXISTS gram_deposits (
+            id {id_col},
+            user_id {big_int} NOT NULL,
+            amount_gram {flt} NOT NULL,
+            tx_hash TEXT DEFAULT '',
+            status TEXT DEFAULT 'pending',
             created_at {flt}
         )
         """)
@@ -1283,6 +1354,9 @@ def get_user_dict(user_id: int):
         "gram_deposited": gram_deposited,
         "gram_withdrawn": gram_withdrawn,
         "gram_withdraw_address": gram_withdraw_address,
+        "gram_pay_asset": GRAM_PAY_ASSET,
+        "gram_to_pay_asset_rate": get_effective_gram_to_usdt_rate(),
+        "rates": dict(_live_rates_cache),
         "energy": int(r[3]),
         "max_energy": int(r[4]),
         "tap_power": round(float(r[5]), 10),
@@ -1411,14 +1485,14 @@ def register_referral(new_user_id: int, new_username: str, referrer_id: int):
     )
 
 
-def apply_paid_invoice(invoice_id: str) -> bool:
+def apply_paid_invoice(invoice_id: str, payload_data: dict | None = None) -> bool:
     inv = db.fetchone(
-        "SELECT user_id, kind, item_id, fulfilled FROM invoices WHERE invoice_id = ?",
+        "SELECT user_id, kind, item_id, amount_usdt, fulfilled FROM invoices WHERE invoice_id = ?",
         (str(invoice_id),),
     )
     if not inv:
         return False
-    user_id, kind, item_id, fulfilled = int(inv[0]), str(inv[1]), str(inv[2]), int(inv[3])
+    user_id, kind, item_id, inv_amt, fulfilled = int(inv[0]), str(inv[1]), str(inv[2]), float(inv[3] or 0.0), int(inv[4])
     if fulfilled == 1:
         return True
 
@@ -1449,6 +1523,20 @@ def apply_paid_invoice(invoice_id: str) -> bool:
         )
     elif kind == "withdraw_unlock":
         db.execute("UPDATE users SET withdraw_unlocked = 1 WHERE user_id = ?", (user_id,))
+    elif kind == "gram_deposit":
+        amt_gram = 0.0
+        if payload_data and payload_data.get("amount_gram") is not None:
+            amt_gram = float(payload_data["amount_gram"])
+        if amt_gram <= 0:
+            amt_gram = inv_amt
+        if amt_gram > 0:
+            db.execute(
+                """UPDATE users
+                   SET balance = ROUND(balance + ?, 10),
+                       gram_deposited = ROUND(COALESCE(gram_deposited, 0) + ?, 10)
+                   WHERE user_id = ?""",
+                (amt_gram, amt_gram, user_id),
+            )
 
     db.execute(
         "UPDATE invoices SET status = 'paid', fulfilled = 1 WHERE invoice_id = ?",
@@ -1495,18 +1583,132 @@ async def cryptopay_request(method: str, params: dict | None = None) -> dict:
         return data["result"]
 
 
+async def cryptopay_transfer(user_id: int, amount: float, spend_id: str, comment: str = "") -> dict:
+    if not CRYPTO_PAY_TOKEN:
+        raise RuntimeError("Не задан CRYPTO_PAY_TOKEN")
+    headers = {"Crypto-Pay-API-Token": CRYPTO_PAY_TOKEN}
+    params = {
+        "user_id": int(user_id),
+        "asset": PAYOUT_ASSET,
+        "amount": f"{amount:.8f}".rstrip("0").rstrip("."),
+        "spend_id": spend_id,
+    }
+    if comment:
+        params["comment"] = comment[:1024]
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        resp = await client.post(f"{CRYPTO_API_BASE}/transfer", headers=headers, json=params)
+        data = resp.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"Crypto Pay transfer error: {data.get('error')}")
+        return data["result"]
+
+
+def _is_ton_address(addr: str) -> bool:
+    s = (addr or "").strip()
+    return len(s) >= 40 and (s.startswith("EQ") or s.startswith("UQ") or s.startswith("0:"))
+
+
+def _parse_tg_user_id(destination: str) -> int | None:
+    s = (destination or "").strip()
+    if s.isdigit():
+        return int(s)
+    if s.lower().startswith("tg:"):
+        tail = s[3:].strip()
+        if tail.isdigit():
+            return int(tail)
+    return None
+
+
+async def send_ton_payout(to_address: str, ton_amount: float, comment: str = "") -> str:
+    if not TON_SENDER_MNEMONIC:
+        raise RuntimeError("Не задан TON_SENDER_MNEMONIC")
+    if not _is_ton_address(to_address):
+        raise RuntimeError(f"Некорректный TON-адрес: {to_address}")
+
+    nano_amount = int(round(ton_amount * 1_000_000_000))
+    if nano_amount <= 0:
+        raise RuntimeError("Сумма в TON слишком мала")
+
+    headers = {"Content-Type": "application/json"}
+    if TONAPI_KEY:
+        headers["Authorization"] = f"Bearer {TONAPI_KEY}"
+
+    payload = {
+        "mnemonic": TON_SENDER_MNEMONIC.split(),
+        "messages": [
+            {
+                "address": to_address.strip(),
+                "amount": str(nano_amount),
+                "text": comment[:200],
+            }
+        ],
+    }
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(f"{TONAPI_BASE}/v2/wallet/send", headers=headers, json=payload)
+        data = resp.json() if resp.content else {}
+        if resp.status_code >= 400 or data.get("error"):
+            raise RuntimeError(f"TonAPI error: {data.get('error') or resp.text}")
+        return str(data.get("message_hash") or data.get("hash") or "sent")
+
+
+async def refresh_market_rates_once() -> dict:
+    usdt_usd = _live_rates_cache["usdt_usd"]
+    gram_usdt = _live_rates_cache["gram_usdt"]
+
+    if CRYPTO_PAY_TOKEN:
+        try:
+            rates = await cryptopay_request("getExchangeRates")
+            if isinstance(rates, list):
+                for r in rates:
+                    src = str(r.get("source", "")).upper()
+                    tgt = str(r.get("target", "")).upper()
+                    val = r.get("rate")
+                    if val is None:
+                        continue
+                    rate_num = float(val)
+                    if rate_num <= 0:
+                        continue
+                    if src == "USDT" and tgt == "USD":
+                        usdt_usd = rate_num
+                    elif src == "GRAM" and tgt == "USDT":
+                        gram_usdt = rate_num
+        except Exception as e:
+            logger.warning("Не удалось обновить курс через Crypto Pay: %s", e)
+
+    _live_rates_cache["usdt_usd"] = round(usdt_usd, 6)
+    _live_rates_cache["gram_usdt"] = round(gram_usdt, 8)
+    _live_rates_cache["updated_at"] = time.time()
+    return dict(_live_rates_cache)
+
+
+async def rates_poller_loop():
+    while True:
+        try:
+            await refresh_market_rates_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("Ошибка цикла обновления курсов: %s", e)
+        await asyncio.sleep(RATE_REFRESH_INTERVAL_SEC)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ensure_active_boss(time.time())
+    await refresh_market_rates_once()
     poll_task = asyncio.create_task(dp.start_polling(bot))
+    rates_task = asyncio.create_task(rates_poller_loop())
     try:
         yield
     finally:
+        rates_task.cancel()
         poll_task.cancel()
-        try:
-            await poll_task
-        except asyncio.CancelledError:
-            pass
+        for t in (rates_task, poll_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
         await bot.session.close()
 
 
@@ -1570,6 +1772,11 @@ class CreateServerInvoicePayload(BaseModel):
     upgrade_id: str
 
 
+class CreateGramDepositInvoicePayload(BaseModel):
+    init_data: str
+    amount_gram: float
+
+
 class CheckInvoicePayload(BaseModel):
     init_data: str
     invoice_id: str
@@ -1586,6 +1793,7 @@ class GramActionPayload(BaseModel):
     action: str
     amount: float
     address: str = ""
+    tx_hash: str = ""
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -1813,7 +2021,6 @@ HTML_PAGE = """<!DOCTYPE html>
     .hint { font-size: 11px; color: var(--muted); margin-top: 5px; line-height: 1.4; }
     .ok { color: var(--emerald); font-weight: 700; }
     .warn { color: var(--amber); font-weight: 700; }
-    .bad { color: var(--rose); font-weight: 700; }
     .check-box { display: none; flex-direction: column; gap: 8px; background: rgba(38, 161, 123, 0.16); border: 1px solid rgba(52, 211, 153, 0.4); border-radius: 15px; padding: 11px; font-size: 12px; }
     .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
     .stat-box {
@@ -2059,8 +2266,9 @@ HTML_PAGE = """<!DOCTYPE html>
         <span class="badge mono" id="gramBalBadge">0.000000 GRAM</span>
       </div>
       <div class="hint mono" id="gramStats">Депозиты: 0.000000 • Выводы: 0.000000 GRAM</div>
+      <div class="hint mono" id="gramRateInfo">Курс: загрузка...</div>
       <input class="input mono" id="gramAmountInput" type="number" step="0.000001" placeholder="Сумма GRAM" />
-      <input class="input mono" id="gramAddressInput" type="text" placeholder="Адрес кошелька для вывода GRAM" />
+      <input class="input mono" id="gramAddressInput" type="text" placeholder="Адрес кошелька / ID для вывода GRAM" />
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px;">
         <button type="button" class="btn-claim" id="gramDepositBtn">➕ Депозит GRAM</button>
         <button type="button" class="btn-sec" style="margin-top:0;" id="gramWithdrawBtn">💸 Вывод GRAM</button>
@@ -2106,7 +2314,7 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <div style="font-weight:800; font-size:14px;">💳 История депозитов (USDT)</div>
+      <div style="font-weight:800; font-size:14px;">💳 История депозитов</div>
       <div class="hist-list" id="depositsHistory"><div class="hint">Депозитов пока нет.</div></div>
     </div>
 
@@ -2200,6 +2408,9 @@ HTML_PAGE = """<!DOCTYPE html>
       gram_deposited: 0.0,
       gram_withdrawn: 0.0,
       gram_withdraw_address: "",
+      gram_pay_asset: "USDT",
+      gram_to_pay_asset_rate: 1.0,
+      rates: { usdt_usd: 0.9988, gram_usdt: 1.0, updated_at: 0 },
       energy: 1000,
       max_energy: 1000,
       tap_power: 0.00000005,
@@ -2246,7 +2457,7 @@ HTML_PAGE = """<!DOCTYPE html>
         document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
         btn.classList.add("active");
         document.getElementById(`panel-${btn.dataset.tab}`).classList.add("active");
-        if (["profile", "groups", "quests", "farm"].includes(btn.dataset.tab)) loadState();
+        if (["profile", "groups", "quests", "farm", "ref"].includes(btn.dataset.tab)) loadState();
       });
     });
 
@@ -2462,8 +2673,15 @@ HTML_PAGE = """<!DOCTYPE html>
       const gBal = Number(state.balance || 0);
       const gDep = Number(state.gram_deposited || 0);
       const gWd = Number(state.gram_withdrawn || 0);
+      const payAsset = state.gram_pay_asset || "USDT";
+      const rate = Number(state.gram_to_pay_asset_rate || 1.0);
+      const usdtUsd = Number((state.rates && state.rates.usdt_usd) || 0.9988);
+
       document.getElementById("gramBalBadge").textContent = `${gBal.toFixed(6)} GRAM`;
       document.getElementById("gramStats").textContent = `Депозиты: ${gDep.toFixed(6)} • Выводы: ${gWd.toFixed(6)} GRAM`;
+      document.getElementById("gramRateInfo").textContent =
+        `Курс: 1 GRAM ≈ ${rate} ${payAsset} • USDT/USD: ${usdtUsd.toFixed(4)} (обновление каждую минуту)`;
+
       const gAddrEl = document.getElementById("gramAddressInput");
       if (gAddrEl && !gAddrEl.value && state.gram_withdraw_address) gAddrEl.value = state.gram_withdraw_address;
 
@@ -2500,7 +2718,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
       const deps = state.deposits || [];
       document.getElementById("depositsHistory").innerHTML = deps.length
-        ? deps.map(d => `<div class="hist-row"><div><div class="hist-title">💳 ${d.label}</div><div class="hist-sub mono">#${d.invoice_id}</div></div><div class="mono">${Number(d.amount_usdt).toFixed(2)} USDT</div></div>`).join("")
+        ? deps.map(d => `<div class="hist-row"><div><div class="hist-title">💳 ${d.label}</div><div class="hist-sub mono">#${d.invoice_id} • ${d.status}</div></div><div class="mono">${Number(d.amount_usdt).toFixed(4)} ${state.gram_pay_asset || "USDT"}</div></div>`).join("")
         : `<div class="hint">Депозитов пока нет.</div>`;
 
       const wds = state.withdrawals || [];
@@ -2713,6 +2931,10 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }, 1200);
 
+    setInterval(() => {
+      if (!rouletteSpinning) loadState();
+    }, 60000);
+
     async function postAction(path, body, onSuccessMsg) {
       const res = await fetch(`${API_URL}${path}`, {
         method: "POST",
@@ -2780,20 +3002,36 @@ HTML_PAGE = """<!DOCTYPE html>
       postAction("/api/groups/send-server", { recipient_id, server_id }, "Сервер передан!");
     });
 
-    async function handleGramAction(action) {
-      const amount = parseFloat(document.getElementById("gramAmountInput").value);
-      const address = document.getElementById("gramAddressInput").value.trim();
-      if (isNaN(amount) || amount <= 0) return tg.showAlert("Введите сумму GRAM больше нуля");
-      await postAction("/api/gram/action", { action, amount, address }, d => d.message || "Готово");
-    }
-    document.getElementById("gramDepositBtn").addEventListener("click", () => handleGramAction("deposit"));
-    document.getElementById("gramWithdrawBtn").addEventListener("click", () => handleGramAction("withdraw"));
-
     function openPayUrl(url) {
       if (!url) return;
       if (tg.openTelegramLink && url.startsWith("https://t.me/")) tg.openTelegramLink(url);
       else if (tg.openLink) tg.openLink(url);
     }
+
+    document.getElementById("gramDepositBtn").addEventListener("click", async () => {
+      const amount_gram = parseFloat(document.getElementById("gramAmountInput").value);
+      if (isNaN(amount_gram) || amount_gram <= 0) return tg.showAlert("Введите сумму GRAM больше нуля");
+      const res = await fetch(`${API_URL}/api/create-gram-deposit-invoice`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, amount_gram })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Ошибка создания счёта");
+      activeInvoiceId = String(data.invoice_id);
+      document.getElementById("pendingInvoiceBox").style.display = "flex";
+      document.getElementById("pendingInvoiceText").textContent =
+        `Счёт #${activeInvoiceId} на ${data.pay_amount} ${data.asset} (за ${data.amount_gram} GRAM) создан.`;
+      openPayUrl(data.bot_invoice_url || data.pay_url);
+      await loadState();
+    });
+
+    document.getElementById("gramWithdrawBtn").addEventListener("click", async () => {
+      const amount_gram = parseFloat(document.getElementById("gramAmountInput").value);
+      const destination = document.getElementById("gramAddressInput").value.trim();
+      if (isNaN(amount_gram) || amount_gram <= 0) return tg.showAlert("Введите сумму GRAM больше нуля");
+      await postAction("/api/withdraw", { amount_gram, destination }, d => `Заявка #${d.withdrawal_id} отправлена!`);
+    });
 
     async function startServerInvoice(upgradeId) {
       const res = await fetch(`${API_URL}/api/create-server-invoice`, {
@@ -2890,6 +3128,7 @@ async def api_meta():
         "min_withdraw_gram": MIN_WITHDRAW_GRAM,
         "required_referrals": REQUIRED_REFERRALS,
         "withdraw_entry_usdt": WITHDRAW_ENTRY_USDT,
+        "rates": dict(_live_rates_cache),
     }
 
 
@@ -3015,40 +3254,47 @@ def api_claim_boss_reward(payload: AuthPayload):
 
 
 @app.post("/api/gram/action")
-def api_gram_action(payload: GramActionPayload):
+async def api_gram_action(payload: GramActionPayload):
     data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
     uid, uname = extract_user_id(data)
-    sync_user(uid, uname)
+    user = sync_user(uid, uname)
     act = (payload.action or "").strip().lower()
     amt = float(payload.amount or 0.0)
     if amt <= 0:
         raise HTTPException(status_code=400, detail="Сумма GRAM должна быть больше нуля")
-    row = db.fetchone(
-        "SELECT balance, gram_deposited, gram_withdrawn, gram_withdraw_address FROM users WHERE user_id = ?",
-        (uid,),
-    )
-    bal = float(row[0] or 0.0)
-    g_dep = float(row[1] or 0.0)
-    g_wd = float(row[2] or 0.0)
-    cur_addr = str(row[3] or "")
 
     if act == "deposit":
-        db.execute(
-            "UPDATE users SET balance = ?, gram_deposited = ? WHERE user_id = ?",
-            (round(bal + amt, 10), round(g_dep + amt, 10), uid),
-        )
-        return {"ok": True, "message": f"Депозит +{amt:.6f} GRAM зачислен", "user": get_user_dict(uid)}
+        tx_note = (payload.tx_hash or payload.address or "").strip()
+        dep_id = db.insert_gram_deposit(uid, amt, tx_note, time.time())
+        if ADMIN_ID:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(text="✅ Зачислить", callback_data=f"gd_ok:{dep_id}"),
+                    InlineKeyboardButton(text="❌ Отклонить", callback_data=f"gd_no:{dep_id}"),
+                ]]
+            )
+            try:
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"📥 <b>Заявка на депозит GRAM #{dep_id}</b>\n"
+                    f"Игрок: <code>{uid}</code> (@{uname or '—'})\n"
+                    f"Сумма: <b>{amt:.8f} GRAM</b>\n"
+                    f"Хэш/комментарий: <code>{tx_note or 'не указан'}</code>",
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "deposit_id": dep_id,
+            "message": f"Заявка на депозит #{dep_id} ({amt:.6f} GRAM) отправлена на проверку администратору",
+            "user": get_user_dict(uid),
+        }
+
     if act == "withdraw":
-        addr = (payload.address or cur_addr or "").strip()
-        if len(addr) < 6:
-            raise HTTPException(status_code=400, detail="Укажите корректный адрес кошелька")
-        if bal < amt:
-            raise HTTPException(status_code=400, detail="Недостаточно GRAM на балансе")
-        db.execute(
-            "UPDATE users SET balance = ?, gram_withdrawn = ?, gram_withdraw_address = ? WHERE user_id = ?",
-            (round(bal - amt, 10), round(g_wd + amt, 10), addr, uid),
-        )
-        return {"ok": True, "message": f"Вывод {amt:.6f} GRAM оформлен", "user": get_user_dict(uid)}
+        return await api_withdraw(WithdrawPayload(init_data=payload.init_data, amount_gram=amt, destination=payload.address))
+
     raise HTTPException(status_code=400, detail="Неизвестное действие GRAM")
 
 
@@ -3406,7 +3652,10 @@ async def api_withdraw(payload: WithdrawPayload):
         raise HTTPException(status_code=400, detail="Недостаточно GRAM")
     if len(dest) < 3:
         raise HTTPException(status_code=400, detail="Укажите корректные реквизиты")
-    db.execute("UPDATE users SET balance = ? WHERE user_id = ?", (round(bal - amount, 10), uid))
+    db.execute(
+        "UPDATE users SET balance = ?, gram_withdrawn = ROUND(COALESCE(gram_withdrawn, 0) + ?, 10), gram_withdraw_address = ? WHERE user_id = ?",
+        (round(bal - amount, 10), amount, dest, uid),
+    )
     wid = db.insert_withdrawal(uid, amount, dest, time.time())
     if ADMIN_ID:
         kb = InlineKeyboardMarkup(
@@ -3425,6 +3674,59 @@ async def api_withdraw(payload: WithdrawPayload):
         except Exception:
             pass
     return {"ok": True, "withdrawal_id": wid, "user": get_user_dict(uid)}
+
+
+@app.post("/api/create-gram-deposit-invoice")
+async def api_create_gram_deposit_invoice(payload: CreateGramDepositInvoicePayload):
+    amt_gram = float(payload.amount_gram or 0.0)
+    if amt_gram <= 0:
+        raise HTTPException(status_code=400, detail="Сумма GRAM должна быть больше нуля")
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    sync_user(uid, uname)
+
+    rate = get_effective_gram_to_usdt_rate()
+    pay_amount = round(amt_gram * rate, 6)
+    amount_str = _fmt_crypto_amount(pay_amount)
+
+    inv = await cryptopay_request(
+        "createInvoice",
+        {
+            "asset": GRAM_PAY_ASSET,
+            "amount": amount_str,
+            "description": f"Gram Miner: депозит {amt_gram:.8f} GRAM ({amount_str} {GRAM_PAY_ASSET})",
+            "payload": json.dumps({
+                "user_id": uid,
+                "kind": "gram_deposit",
+                "item_id": "gram_deposit",
+                "amount_gram": amt_gram,
+                "pay_amount": pay_amount,
+                "pay_asset": GRAM_PAY_ASSET,
+            }),
+        },
+    )
+    invoice_id = str(inv["invoice_id"])
+    db.upsert_invoice(
+        invoice_id=invoice_id,
+        user_id=uid,
+        kind="gram_deposit",
+        item_id="gram_deposit",
+        label=f"Депозит {amt_gram:.6f} GRAM ({amount_str} {GRAM_PAY_ASSET})",
+        amount_usdt=pay_amount if GRAM_PAY_ASSET == "USDT" else amt_gram,
+        status=inv.get("status", "active"),
+        created_at=time.time(),
+    )
+    return {
+        "invoice_id": invoice_id,
+        "amount_gram": amt_gram,
+        "pay_amount": pay_amount,
+        "asset": GRAM_PAY_ASSET,
+        "rate": rate,
+        "rates": dict(_live_rates_cache),
+        "bot_invoice_url": inv.get("bot_invoice_url"),
+        "pay_url": inv.get("pay_url"),
+        "status": inv.get("status"),
+    }
 
 
 @app.post("/api/create-server-invoice")
@@ -3483,9 +3785,16 @@ async def api_check_invoice(payload: CheckInvoicePayload):
     items = res.get("items") or []
     if not items:
         return {"paid": False, "status": "not_found"}
-    status = items[0].get("status")
+    item = items[0]
+    status = item.get("status")
+    payload_data = None
+    if item.get("payload"):
+        try:
+            payload_data = json.loads(item["payload"])
+        except Exception:
+            payload_data = None
     if status == "paid":
-        apply_paid_invoice(str(payload.invoice_id))
+        apply_paid_invoice(str(payload.invoice_id), payload_data=payload_data)
         return {"paid": True, "status": "paid", "user": get_user_dict(uid)}
     db.execute("UPDATE invoices SET status = ? WHERE invoice_id = ?", (str(status), str(payload.invoice_id)))
     return {"paid": False, "status": status}
@@ -3502,9 +3811,16 @@ async def webhook_cryptopay(request: Request):
             raise HTTPException(status_code=401, detail="Invalid signature")
     body = json.loads(raw_body.decode("utf-8"))
     if body.get("update_type") == "invoice_paid":
-        inv_id = (body.get("payload") or {}).get("invoice_id")
+        inv_payload = body.get("payload") or {}
+        inv_id = inv_payload.get("invoice_id")
+        parsed_meta = None
+        if inv_payload.get("payload"):
+            try:
+                parsed_meta = json.loads(inv_payload["payload"])
+            except Exception:
+                parsed_meta = None
         if inv_id is not None:
-            apply_paid_invoice(str(inv_id))
+            apply_paid_invoice(str(inv_id), payload_data=parsed_meta)
     return {"ok": True}
 
 
@@ -3638,14 +3954,14 @@ async def cmd_withdraws(message: Message):
     await message.answer("📋 <b>Последние заявки:</b>\n" + "\n".join(lines), parse_mode="HTML")
 
 
-@dp.callback_query(F.data.startswith("wd_ok:") | F.data.startswith("wd_no:"))
-async def cb_withdraw_decision(call: CallbackQuery):
+@dp.callback_query(F.data.startswith("gd_ok:") | F.data.startswith("gd_no:"))
+async def cb_gram_deposit_decision(call: CallbackQuery):
     if ADMIN_ID and call.from_user.id != ADMIN_ID:
         await call.answer("Нет прав администратора", show_alert=True)
         return
-    action, wid_str = call.data.split(":", 1)
-    wid = int(wid_str)
-    row = db.fetchone("SELECT user_id, amount_gram, status FROM withdrawals WHERE id = ?", (wid,))
+    action, dep_str = call.data.split(":", 1)
+    dep_id = int(dep_str)
+    row = db.fetchone("SELECT user_id, amount_gram, status FROM gram_deposits WHERE id = ?", (dep_id,))
     if not row:
         await call.answer("Заявка не найдена", show_alert=True)
         return
@@ -3653,19 +3969,113 @@ async def cb_withdraw_decision(call: CallbackQuery):
     if status != "pending":
         await call.answer(f"Заявка уже обработана ({status})", show_alert=True)
         return
-    if action == "wd_ok":
-        db.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (wid,))
+    if action == "gd_ok":
+        db.execute("UPDATE gram_deposits SET status = 'approved' WHERE id = ?", (dep_id,))
+        db.execute(
+            "UPDATE users SET balance = ROUND(balance + ?, 10), gram_deposited = ROUND(COALESCE(gram_deposited, 0) + ?, 10) WHERE user_id = ?",
+            (amt, amt, uid),
+        )
         try:
-            await bot.send_message(uid, f"✅ Ваша заявка на вывод <b>{amt:.8f} GRAM</b> одобрена!", parse_mode="HTML")
+            await bot.send_message(uid, f"✅ Ваш депозит <b>{amt:.8f} GRAM</b> подтверждён и зачислен!", parse_mode="HTML")
         except Exception:
             pass
-        await call.message.edit_text((call.message.text or "") + "\n\n✅ <b>ОДОБРЕНО</b>", parse_mode="HTML")
+        await call.message.edit_text((call.message.text or "") + "\n\n✅ <b>ЗАЧИСЛЕНО</b>", parse_mode="HTML")
+        await call.answer("Зачислено")
+    else:
+        db.execute("UPDATE gram_deposits SET status = 'rejected' WHERE id = ?", (dep_id,))
+        try:
+            await bot.send_message(uid, f"❌ Заявка на депозит <b>{amt:.8f} GRAM</b> отклонена.", parse_mode="HTML")
+        except Exception:
+            pass
+        await call.message.edit_text((call.message.text or "") + "\n\n❌ <b>ОТКЛОНЕНО</b>", parse_mode="HTML")
+        await call.answer("Отклонено")
+
+
+@dp.callback_query(F.data.startswith("wd_ok:") | F.data.startswith("wd_no:"))
+async def cb_withdraw_decision(call: CallbackQuery):
+    if ADMIN_ID and call.from_user.id != ADMIN_ID:
+        await call.answer("Нет прав администратора", show_alert=True)
+        return
+    action, wid_str = call.data.split(":", 1)
+    wid = int(wid_str)
+    row = db.fetchone("SELECT user_id, amount_gram, destination, status FROM withdrawals WHERE id = ?", (wid,))
+    if not row:
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+    uid, amt, dest, status = int(row[0]), float(row[1]), str(row[2] or ""), str(row[3])
+    if status != "pending":
+        await call.answer(f"Заявка уже обработана ({status})", show_alert=True)
+        return
+
+    if action == "wd_ok":
+        payout_note = ""
+        if TON_SENDER_MNEMONIC and GRAM_TO_TON_RATE > 0 and _is_ton_address(dest):
+            ton_amt = round(amt * GRAM_TO_TON_RATE, 6)
+            try:
+                tx_hash = await send_ton_payout(
+                    to_address=dest,
+                    ton_amount=ton_amt,
+                    comment=f"Gram Miner #{wid}",
+                )
+                payout_note = f"\n⛓️ Отправлено в TON: <b>{ton_amt} TON</b> (<code>{tx_hash}</code>)"
+            except Exception as e:
+                await call.answer(f"Ошибка отправки TON: {e}", show_alert=True)
+                await call.message.reply(
+                    f"⚠️ <b>Автоотправка TON по заявке #{wid} не прошла:</b>\n<code>{e}</code>\n"
+                    f"Заявка оставлена в статусе <b>pending</b>.",
+                    parse_mode="HTML",
+                )
+                return
+        elif CRYPTO_PAY_TOKEN and GRAM_TO_PAYOUT_RATE > 0:
+            payout_amt = round(amt * GRAM_TO_PAYOUT_RATE, 8)
+            target_tg_id = _parse_tg_user_id(dest) or uid
+            if payout_amt > 0:
+                try:
+                    tx = await cryptopay_transfer(
+                        user_id=target_tg_id,
+                        amount=payout_amt,
+                        spend_id=f"wd_{wid}_{uuid.uuid4().hex[:8]}",
+                        comment=f"Gram Miner: вывод #{wid} ({amt:.8f} GRAM)",
+                    )
+                    tx_id = tx.get("transfer_id", "")
+                    payout_note = f"\n💸 Автоперевод: <b>{payout_amt} {PAYOUT_ASSET}</b> (ID <code>{tx_id}</code>)"
+                except Exception as e:
+                    await call.answer(f"Ошибка автоперевода: {e}", show_alert=True)
+                    await call.message.reply(
+                        f"⚠️ <b>Автоперевод по заявке #{wid} не прошёл:</b>\n<code>{e}</code>\n"
+                        f"Заявка оставлена в статусе <b>pending</b>.",
+                        parse_mode="HTML",
+                    )
+                    return
+
+        db.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (wid,))
+        try:
+            await bot.send_message(
+                uid,
+                f"✅ Ваша заявка на вывод <b>{amt:.8f} GRAM</b> одобрена!{payout_note}",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        await call.message.edit_text(
+            (call.message.text or "") + f"\n\n✅ <b>ОДОБРЕНО</b>{payout_note}",
+            parse_mode="HTML",
+        )
         await call.answer("Одобрено")
     else:
         db.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", (wid,))
-        db.execute("UPDATE users SET balance = ROUND(balance + ?, 10) WHERE user_id = ?", (amt, uid))
+        db.execute(
+            "UPDATE users SET balance = ROUND(balance + ?, 10), gram_withdrawn = ROUND(GREATEST(0, COALESCE(gram_withdrawn, 0) - ?), 10) WHERE user_id = ?"
+            if USE_PG
+            else "UPDATE users SET balance = ROUND(balance + ?, 10), gram_withdrawn = ROUND(MAX(0, COALESCE(gram_withdrawn, 0) - ?), 10) WHERE user_id = ?",
+            (amt, amt, uid),
+        )
         try:
-            await bot.send_message(uid, f"❌ Заявка на вывод <b>{amt:.8f} GRAM</b> отклонена. Средства возвращены.", parse_mode="HTML")
+            await bot.send_message(
+                uid,
+                f"❌ Заявка на вывод <b>{amt:.8f} GRAM</b> отклонена. Средства возвращены на баланс.",
+                parse_mode="HTML",
+            )
         except Exception:
             pass
         await call.message.edit_text((call.message.text or "") + "\n\n❌ <b>ОТКЛОНЕНО</b>", parse_mode="HTML")
