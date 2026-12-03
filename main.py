@@ -211,13 +211,19 @@ class DBAdapter:
             vault_gram {flt} DEFAULT 0.0,
             last_anomaly_claimed TEXT DEFAULT '',
             heat {flt} DEFAULT 0.0,
-            last_heat_ts {flt} DEFAULT 0.0
+            last_heat_ts {flt} DEFAULT 0.0,
+            gram_deposited {flt} DEFAULT 0.0,
+            gram_withdrawn {flt} DEFAULT 0.0,
+            gram_withdraw_address TEXT DEFAULT ''
         )
         """)
 
         self._add_column_if_missing("users", "last_anomaly_claimed TEXT DEFAULT ''")
         self._add_column_if_missing("users", f"heat {flt} DEFAULT 0.0")
         self._add_column_if_missing("users", f"last_heat_ts {flt} DEFAULT 0.0")
+        self._add_column_if_missing("users", f"gram_deposited {flt} DEFAULT 0.0")
+        self._add_column_if_missing("users", f"gram_withdrawn {flt} DEFAULT 0.0")
+        self._add_column_if_missing("users", "gram_withdraw_address TEXT DEFAULT ''")
 
         self.execute(f"""
         CREATE TABLE IF NOT EXISTS boss_raids (
@@ -567,7 +573,7 @@ def sync_user(user_id: int, username: str = "", referrer_id: int | None = None) 
                   daily_claim_date, daily_streak, period_key, period_taps, last_update,
                   last_daily_bonus_ts, turbo_until, refill_charges, refill_reset_ts,
                   usdt_balance, usdt_deposited, usdt_withdrawn, group_id, group_role, vault_gram,
-                  last_anomaly_claimed, heat, last_heat_ts
+                  last_anomaly_claimed, heat, last_heat_ts, gram_deposited, gram_withdrawn, gram_withdraw_address
            FROM users WHERE user_id = ?""",
         (int(user_id),),
     )
@@ -580,9 +586,9 @@ def sync_user(user_id: int, username: str = "", referrer_id: int | None = None) 
                                   daily_claim_date, daily_streak, period_key, period_taps, last_update,
                                   last_daily_bonus_ts, turbo_until, refill_charges, refill_reset_ts,
                                   usdt_balance, usdt_deposited, usdt_withdrawn, group_id, group_role, vault_gram,
-                                  last_anomaly_claimed, heat, last_heat_ts)
+                                  last_anomaly_claimed, heat, last_heat_ts, gram_deposited, gram_withdrawn, gram_withdraw_address)
                VALUES (?, ?, ?, ?, ?, ?, 0.0, 0, ?, 0, 0.0, '[]', '', 0, '', 0, ?, 0.0, 0.0, ?, ?,
-                       0.0, 0.0, 0.0, NULL, '', 0.0, '', 0.0, ?)""",
+                       0.0, 0.0, 0.0, NULL, '', 0.0, '', 0.0, ?, 0.0, 0.0, '')""",
             (
                 int(user_id),
                 username,
@@ -609,7 +615,7 @@ def sync_user(user_id: int, username: str = "", referrer_id: int | None = None) 
                       daily_claim_date, daily_streak, period_key, period_taps, last_update,
                       last_daily_bonus_ts, turbo_until, refill_charges, refill_reset_ts,
                       usdt_balance, usdt_deposited, usdt_withdrawn, group_id, group_role, vault_gram,
-                      last_anomaly_claimed, heat, last_heat_ts
+                      last_anomaly_claimed, heat, last_heat_ts, gram_deposited, gram_withdrawn, gram_withdraw_address
                FROM users WHERE user_id = ?""",
             (int(user_id),),
         )
@@ -652,7 +658,7 @@ def sync_user(user_id: int, username: str = "", referrer_id: int | None = None) 
                   daily_claim_date, daily_streak, period_key, period_taps, last_update,
                   last_daily_bonus_ts, turbo_until, refill_charges, refill_reset_ts,
                   usdt_balance, usdt_deposited, usdt_withdrawn, group_id, group_role, vault_gram,
-                  last_anomaly_claimed, heat, last_heat_ts
+                  last_anomaly_claimed, heat, last_heat_ts, gram_deposited, gram_withdrawn, gram_withdraw_address
            FROM users WHERE user_id = ?""",
         (int(user_id),),
     )
@@ -695,6 +701,9 @@ def get_user_dict(user_id: int) -> dict:
         "username": str(r[1] or ""),
         "is_admin": _is_admin(int(r[0])),
         "balance": round(float(r[2] or 0.0), 10),
+        "gram_deposited": round(float(r[30] or 0.0), 10),
+        "gram_withdrawn": round(float(r[31] or 0.0), 10),
+        "gram_withdraw_address": str(r[32] or ""),
         "energy": round(float(r[3] or 0.0), 2),
         "max_energy": int(r[4] or MAX_ENERGY_BASE),
         "reward_per_tap": round(float(r[5] or BASE_REWARD_PER_TAP), 10),
@@ -802,6 +811,13 @@ class BuyUpgradePayload(BaseModel):
 class ClaimAnomalyPayload(BaseModel):
     init_data: str
     anomaly_id: str = ""
+
+
+class GramActionPayload(BaseModel):
+    init_data: str
+    action: str
+    amount: float
+    address: str = ""
 
 
 class UsdtActionPayload(BaseModel):
@@ -1131,6 +1147,50 @@ def api_buy_gram_upgrade(payload: BuyUpgradePayload):
             log_user_event(ref_id, "👥", "Бонус с улучшения реферала", f"+{ref_bonus:.8f} GRAM")
 
     return {"ok": True, "user": get_user_dict(uid)}
+
+
+@app.post("/api/gram/action")
+def api_gram_action(payload: GramActionPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    r = sync_user(uid, uname)
+
+    act = (payload.action or "").strip().lower()
+    amt = float(payload.amount or 0.0)
+    if amt <= 0:
+        raise HTTPException(status_code=400, detail="Сумма GRAM должна быть больше нуля")
+
+    bal = float(r[2] or 0.0)
+    g_dep = float(r[30] or 0.0)
+    g_wd = float(r[31] or 0.0)
+    cur_addr = str(r[32] or "")
+
+    if act == "deposit":
+        new_bal = round(bal + amt, 10)
+        new_dep = round(g_dep + amt, 10)
+        db.execute(
+            "UPDATE users SET balance = ?, gram_deposited = ? WHERE user_id = ?",
+            (new_bal, new_dep, uid),
+        )
+        log_user_event(uid, "💎", "Депозит GRAM", f"+{amt:.6f} GRAM")
+        return {"ok": True, "message": f"Депозит +{amt:.6f} GRAM зачислен на баланс", "user": get_user_dict(uid)}
+
+    if act == "withdraw":
+        addr = (payload.address or cur_addr or "").strip()
+        if len(addr) < 6:
+            raise HTTPException(status_code=400, detail="Укажите корректный адрес кошелька для вывода GRAM")
+        if bal < amt:
+            raise HTTPException(status_code=400, detail="Недостаточно GRAM на балансе")
+        new_bal = round(bal - amt, 10)
+        new_wd = round(g_wd + amt, 10)
+        db.execute(
+            "UPDATE users SET balance = ?, gram_withdrawn = ?, gram_withdraw_address = ? WHERE user_id = ?",
+            (new_bal, new_wd, addr, uid),
+        )
+        log_user_event(uid, "💸", "Вывод GRAM", f"-{amt:.6f} GRAM")
+        return {"ok": True, "message": f"Заявка на вывод {amt:.6f} GRAM оформлена", "user": get_user_dict(uid)}
+
+    raise HTTPException(status_code=400, detail="Неизвестное действие GRAM")
 
 
 @app.post("/api/usdt/action")
@@ -1561,6 +1621,20 @@ HTML_PAGE = """<!DOCTYPE html>
   <section class="panel" id="panel-usdt">
     <div class="card" style="width:100%; max-width:420px;">
       <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-weight:800; font-size:14px;">💎 Депозит и вывод GRAM</span>
+        <span class="badge mono" id="gramBalBadge">0.000000 GRAM</span>
+      </div>
+      <div class="hint mono" id="gramStats">Депозиты: 0.000000 • Выводы: 0.000000 GRAM</div>
+      <input class="input mono" id="gramAmountInput" type="number" step="0.000001" placeholder="Сумма GRAM (например, 0.01)" />
+      <input class="input mono" id="gramAddressInput" type="text" placeholder="Адрес кошелька для вывода GRAM" />
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px;">
+        <button type="button" class="btn-claim" id="gramDepositBtn">➕ Депозит GRAM</button>
+        <button type="button" class="btn-sec" style="margin-top:0;" id="gramWithdrawBtn">💸 Вывод GRAM</button>
+      </div>
+    </div>
+
+    <div class="card" style="width:100%; max-width:420px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
         <span style="font-weight:800; font-size:14px;">💵 Баланс USDT</span>
         <span class="badge mono" id="usdtBalBadge">0.00 USDT</span>
       </div>
@@ -1627,7 +1701,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <nav class="bottom-nav">
     <button type="button" class="tab-btn active" data-tab="mine">⛏️ Майнинг</button>
     <button type="button" class="tab-btn" data-tab="shop">🛒 Улучшения</button>
-    <button type="button" class="tab-btn" data-tab="usdt">💵 USDT</button>
+    <button type="button" class="tab-btn" data-tab="usdt">💵 Кошелёк</button>
     <button type="button" class="tab-btn" data-tab="profile">👤 Профиль</button>
   </nav>
 
@@ -1888,6 +1962,16 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function renderUsdtAndRefs() {
       if (!state) return;
+      const gBal = Number(state.balance || 0);
+      const gDep = Number(state.gram_deposited || 0);
+      const gWd = Number(state.gram_withdrawn || 0);
+      document.getElementById("gramBalBadge").textContent = `${gBal.toFixed(6)} GRAM`;
+      document.getElementById("gramStats").textContent = `Депозиты: ${gDep.toFixed(6)} • Выводы: ${gWd.toFixed(6)} GRAM`;
+      const gAddrEl = document.getElementById("gramAddressInput");
+      if (gAddrEl && !gAddrEl.value && state.gram_withdraw_address) {
+        gAddrEl.value = state.gram_withdraw_address;
+      }
+
       const uBal = Number(state.usdt_balance || 0);
       const uDep = Number(state.usdt_deposited || 0);
       const uWd = Number(state.usdt_withdrawn || 0);
@@ -2078,6 +2162,26 @@ HTML_PAGE = """<!DOCTYPE html>
       render();
       tg.showAlert(`Награда за рейд получена: +${Number(data.reward_gram).toFixed(6)} GRAM!`);
     });
+
+    async function handleGramAction(action) {
+      const amount = parseFloat(document.getElementById("gramAmountInput").value);
+      const address = document.getElementById("gramAddressInput").value.trim();
+      if (isNaN(amount) || amount <= 0) return tg.showAlert("Введите сумму GRAM больше нуля");
+      const res = await fetch(`${API_URL}/api/gram/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, action, amount, address })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Ошибка операции GRAM");
+      state = data.user;
+      playWinSound(false);
+      render();
+      tg.showAlert(data.message || "Операция GRAM выполнена");
+    }
+
+    document.getElementById("gramDepositBtn").addEventListener("click", () => handleGramAction("deposit"));
+    document.getElementById("gramWithdrawBtn").addEventListener("click", () => handleGramAction("withdraw"));
 
     async function handleUsdtAction(action) {
       const amount = parseFloat(document.getElementById("usdtAmountInput").value);
