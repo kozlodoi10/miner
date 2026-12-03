@@ -7,9 +7,15 @@ import sqlite3
 import time
 from urllib.parse import parse_qsl
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    WebAppInfo,
+)
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
@@ -18,6 +24,7 @@ import httpx
 import uvicorn
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9248008736:AAH4CG2wd7-GvQIJWgdknT-yWcN0fOGPyNE")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8356690949"))  # Укажите ваш числовой Telegram ID
 WEBAPP_URL = os.getenv("RENDER_EXTERNAL_URL", "https://example.com")
 
 CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "")
@@ -36,11 +43,46 @@ ENERGY_REGEN_PER_SEC = 3.0
 MIN_WITHDRAW_GRAM = 50.0
 REQUIRED_REFERRALS = 15
 
+# Прокачка за игровой GRAM (стоимость растёт с уровнем)
+GRAM_UPGRADES = {
+    "drill_tap": {
+        "id": "drill_tap",
+        "title": "Алмазный бур",
+        "desc": "Повышает добычу GRAM за каждый клик",
+        "base_cost": 0.00005,
+        "mult": 1.75,
+        "add_power": 0.0000001,
+        "add_auto": 0.0,
+        "add_energy": 0,
+    },
+    "auto_rig": {
+        "id": "auto_rig",
+        "title": "Авто-ферма GRAM",
+        "desc": "Увеличивает пассивную добычу в секунду",
+        "base_cost": 0.0001,
+        "mult": 1.85,
+        "add_power": 0.0,
+        "add_auto": 0.0000001,
+        "add_energy": 0,
+    },
+    "core_cell": {
+        "id": "core_cell",
+        "title": "Ёмкость ядра",
+        "desc": "Добавляет максимальный запас энергии",
+        "base_cost": 0.00008,
+        "mult": 1.7,
+        "add_power": 0.0,
+        "add_auto": 0.0,
+        "add_energy": 250,
+    },
+}
+
+# Ускорители за USDT через Crypto Pay
 USDT_UPGRADES = {
     "rig_mk1": {
         "id": "rig_mk1",
         "title": "ASIC Rig v1",
-        "desc": "Увеличивает клик, автомайнинг и запас энергии",
+        "desc": "Усиливает клик, автомайнинг и батарею",
         "price_usdt": 1.0,
         "add_power": 0.0000005,
         "add_auto": 0.0000005,
@@ -49,7 +91,7 @@ USDT_UPGRADES = {
     "overclock_core": {
         "id": "overclock_core",
         "title": "Overclock Core",
-        "desc": "Ускоряет ручную и пассивную добычу GRAM",
+        "desc": "Мощный разгон добычи GRAM",
         "price_usdt": 3.5,
         "add_power": 0.0000025,
         "add_auto": 0.0000020,
@@ -58,7 +100,7 @@ USDT_UPGRADES = {
     "quantum_cluster": {
         "id": "quantum_cluster",
         "title": "Quantum Cluster",
-        "desc": "Топовый кластер добычи GRAM и батарея",
+        "desc": "Максимальный буст добычи и энергии",
         "price_usdt": 10.0,
         "add_power": 0.0000100,
         "add_auto": 0.0000080,
@@ -66,7 +108,7 @@ USDT_UPGRADES = {
     },
 }
 
-conn = sqlite3.connect("miner_v2.db", check_same_thread=False)
+conn = sqlite3.connect("miner_v3.db", check_same_thread=False)
 cur = conn.cursor()
 cur.execute("""
 CREATE TABLE IF NOT EXISTS users (
@@ -80,6 +122,7 @@ CREATE TABLE IF NOT EXISTS users (
     total_taps INTEGER DEFAULT 0,
     referrals_count INTEGER DEFAULT 0,
     referred_by INTEGER,
+    levels_json TEXT DEFAULT '{}',
     upgrades_json TEXT DEFAULT '{}',
     last_update REAL
 )
@@ -88,7 +131,8 @@ cur.execute("""
 CREATE TABLE IF NOT EXISTS invoices (
     invoice_id TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
-    upgrade_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    item_id TEXT NOT NULL,
     amount_usdt REAL NOT NULL,
     status TEXT DEFAULT 'active',
     fulfilled INTEGER DEFAULT 0,
@@ -108,16 +152,26 @@ CREATE TABLE IF NOT EXISTS withdrawals (
 conn.commit()
 
 
+def calc_gram_upgrade_cost(up: dict, current_level: int) -> float:
+    return round(float(up["base_cost"]) * (float(up["mult"]) ** max(0, current_level)), 10)
+
+
 def get_user_dict(user_id: int):
     cur.execute(
         """SELECT user_id, username, balance, energy, max_energy, tap_power,
-                  auto_per_sec, total_taps, referrals_count, upgrades_json
+                  auto_per_sec, total_taps, referrals_count, levels_json, upgrades_json
            FROM users WHERE user_id = ?""",
         (user_id,),
     )
     r = cur.fetchone()
     if not r:
         return None
+    levels = json.loads(r[9] or "{}")
+    gram_costs = {}
+    for k, up in GRAM_UPGRADES.items():
+        lvl = int(levels.get(k, 0))
+        gram_costs[k] = calc_gram_upgrade_cost(up, lvl)
+
     return {
         "user_id": r[0],
         "username": r[1],
@@ -130,7 +184,9 @@ def get_user_dict(user_id: int):
         "referrals_count": int(r[8] or 0),
         "required_referrals": REQUIRED_REFERRALS,
         "min_withdraw": MIN_WITHDRAW_GRAM,
-        "upgrades": json.loads(r[9] or "{}"),
+        "levels": levels,
+        "gram_costs": gram_costs,
+        "upgrades": json.loads(r[10] or "{}"),
     }
 
 
@@ -143,8 +199,8 @@ def sync_user(user_id: int, username: str = ""):
             """INSERT INTO users (
                    user_id, username, balance, energy, max_energy,
                    tap_power, auto_per_sec, total_taps, referrals_count,
-                   referred_by, upgrades_json, last_update
-               ) VALUES (?, ?, 0.0, ?, ?, ?, ?, 0, 0, NULL, '{}', ?)""",
+                   referred_by, levels_json, upgrades_json, last_update
+               ) VALUES (?, ?, 0.0, ?, ?, ?, ?, 0, 0, NULL, '{}', '{}', ?)""",
             (
                 user_id,
                 username,
@@ -162,7 +218,7 @@ def sync_user(user_id: int, username: str = ""):
     energy = float(row[3])
     max_energy = int(row[4])
     auto_per_sec = float(row[6])
-    last_update = float(row[11] or now)
+    last_update = float(row[12] or now)
     elapsed = max(0.0, now - last_update)
 
     new_energy = min(float(max_energy), energy + elapsed * ENERGY_REGEN_PER_SEC)
@@ -199,43 +255,44 @@ def register_referral(new_user_id: int, new_username: str, referrer_id: int):
     conn.commit()
 
 
-def apply_paid_upgrade(invoice_id: str) -> bool:
+def apply_paid_invoice(invoice_id: str) -> bool:
     cur.execute(
-        "SELECT user_id, upgrade_id, fulfilled FROM invoices WHERE invoice_id = ?",
+        "SELECT user_id, kind, item_id, fulfilled FROM invoices WHERE invoice_id = ?",
         (str(invoice_id),),
     )
     inv = cur.fetchone()
     if not inv:
         return False
-    user_id, upgrade_id, fulfilled = int(inv[0]), str(inv[1]), int(inv[2])
+    user_id, kind, item_id, fulfilled = int(inv[0]), str(inv[1]), str(inv[2]), int(inv[3])
     if fulfilled == 1:
         return True
 
-    up = USDT_UPGRADES.get(upgrade_id)
-    if not up:
-        return False
+    if kind == "upgrade":
+        up = USDT_UPGRADES.get(item_id)
+        if not up:
+            return False
+        sync_user(user_id)
+        cur.execute(
+            "SELECT tap_power, auto_per_sec, max_energy, upgrades_json FROM users WHERE user_id = ?",
+            (user_id,),
+        )
+        u_row = cur.fetchone()
+        if not u_row:
+            return False
 
-    sync_user(user_id)
-    cur.execute(
-        "SELECT tap_power, auto_per_sec, max_energy, upgrades_json FROM users WHERE user_id = ?",
-        (user_id,),
-    )
-    u_row = cur.fetchone()
-    if not u_row:
-        return False
+        new_power = round(float(u_row[0]) + float(up["add_power"]), 10)
+        new_auto = round(float(u_row[1]) + float(up["add_auto"]), 10)
+        new_max_energy = int(u_row[2]) + int(up["add_energy"])
+        upgrades_map = json.loads(u_row[3] or "{}")
+        upgrades_map[item_id] = int(upgrades_map.get(item_id, 0)) + 1
 
-    new_power = round(float(u_row[0]) + float(up["add_power"]), 10)
-    new_auto = round(float(u_row[1]) + float(up["add_auto"]), 10)
-    new_max_energy = int(u_row[2]) + int(up["add_energy"])
-    upgrades_map = json.loads(u_row[3] or "{}")
-    upgrades_map[upgrade_id] = int(upgrades_map.get(upgrade_id, 0)) + 1
+        cur.execute(
+            """UPDATE users
+               SET tap_power = ?, auto_per_sec = ?, max_energy = ?, energy = ?, upgrades_json = ?
+               WHERE user_id = ?""",
+            (new_power, new_auto, new_max_energy, float(new_max_energy), json.dumps(upgrades_map), user_id),
+        )
 
-    cur.execute(
-        """UPDATE users
-           SET tap_power = ?, auto_per_sec = ?, max_energy = ?, energy = ?, upgrades_json = ?
-           WHERE user_id = ?""",
-        (new_power, new_auto, new_max_energy, float(new_max_energy), json.dumps(upgrades_map), user_id),
-    )
     cur.execute(
         "UPDATE invoices SET status = 'paid', fulfilled = 1 WHERE invoice_id = ?",
         (str(invoice_id),),
@@ -300,9 +357,19 @@ class TapPayload(BaseModel):
     taps: int = 1
 
 
+class GramUpgradePayload(BaseModel):
+    init_data: str
+    upgrade_id: str
+
+
 class CreateInvoicePayload(BaseModel):
     init_data: str
     upgrade_id: str
+
+
+class DonatePayload(BaseModel):
+    init_data: str
+    amount_usdt: float
 
 
 class CheckInvoicePayload(BaseModel):
@@ -326,9 +393,9 @@ HTML_PAGE = """<!DOCTYPE html>
   <style>
     :root {
       --bg: #050811;
-      --surface: rgba(15, 23, 42, 0.72);
+      --surface: rgba(15, 23, 42, 0.78);
       --border: rgba(148, 163, 184, 0.14);
-      --border-hi: rgba(56, 189, 248, 0.35);
+      --border-hi: rgba(56, 189, 248, 0.36);
       --cyan: #38bdf8;
       --indigo: #818cf8;
       --emerald: #34d399;
@@ -344,134 +411,183 @@ HTML_PAGE = """<!DOCTYPE html>
       min-height: 100vh;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
       background:
-        radial-gradient(ellipse 80% 45% at 50% -5%, rgba(56, 189, 248, 0.24), transparent 65%),
-        radial-gradient(ellipse 60% 35% at 90% 15%, rgba(129, 140, 248, 0.14), transparent 60%),
+        radial-gradient(ellipse 85% 45% at 50% -8%, rgba(56, 189, 248, 0.24), transparent 65%),
+        radial-gradient(ellipse 65% 35% at 90% 15%, rgba(129, 140, 248, 0.15), transparent 60%),
         var(--bg);
       color: var(--text);
       display: flex;
       flex-direction: column;
-      padding: 14px 14px 22px;
-      gap: 12px;
+      padding: 12px 12px 24px;
+      gap: 10px;
       user-select: none;
     }
     .mono { font-family: var(--num); font-variant-numeric: tabular-nums; }
     .header-card {
-      background: linear-gradient(160deg, rgba(20, 30, 54, 0.85), rgba(10, 15, 28, 0.9));
+      background: linear-gradient(160deg, rgba(20, 30, 54, 0.9), rgba(9, 14, 26, 0.94));
       border: 1px solid var(--border);
       border-radius: 20px;
-      padding: 14px 16px;
+      padding: 13px 15px;
     }
-    .header-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
-    .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); }
-    .auto-badge { font-size: 11px; font-weight: 700; color: #a5f3fc; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.25); padding: 3px 9px; border-radius: 999px; }
-    .balance-main { margin-top: 6px; font-size: 27px; font-weight: 800; color: #ffffff; }
-    .balance-unit { font-size: 13px; font-weight: 700; color: var(--cyan); margin-left: 4px; }
-    .metrics-strip { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
-    .metric-item { background: rgba(2, 6, 23, 0.45); border: 1px solid rgba(148, 163, 184, 0.08); border-radius: 12px; padding: 8px 10px; }
-    .metric-k { font-size: 10px; text-transform: uppercase; color: var(--muted); }
-    .metric-v { font-size: 12px; font-weight: 700; color: #e2e8f0; margin-top: 2px; }
-    .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; background: rgba(11, 17, 32, 0.88); padding: 4px; border-radius: 16px; border: 1px solid var(--border); }
-    .tab-btn { border: 1px solid transparent; background: transparent; color: var(--muted); padding: 10px 6px; border-radius: 12px; font-weight: 700; font-size: 12px; cursor: pointer; }
+    .header-top { display: flex; justify-content: space-between; align-items: center; }
+    .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 800; letter-spacing: 0.08em; color: var(--muted); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+    .auto-pill { font-size: 11px; font-weight: 700; color: #a5f3fc; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.25); padding: 3px 9px; border-radius: 999px; }
+    .bal-row { margin-top: 6px; font-size: 26px; font-weight: 800; }
+    .bal-unit { font-size: 13px; color: var(--cyan); margin-left: 5px; }
+    .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+    .metric { background: rgba(2, 6, 23, 0.5); border-radius: 12px; padding: 7px 10px; }
+    .metric-l { font-size: 10px; text-transform: uppercase; color: var(--muted); }
+    .metric-v { font-size: 12px; font-weight: 700; margin-top: 2px; }
+
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      background: rgba(11, 17, 32, 0.9);
+      padding: 4px;
+      border-radius: 15px;
+      border: 1px solid var(--border);
+    }
+    .tab-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 9px 4px;
+      border-radius: 11px;
+      font-weight: 700;
+      font-size: 11px;
+      cursor: pointer;
+    }
     .tab-btn.active { background: #1e293b; color: var(--text); border-color: var(--border-hi); }
-    .panel { display: none; flex-direction: column; gap: 12px; flex: 1; }
+
+    .panel { display: none; flex-direction: column; gap: 10px; flex: 1; }
     .panel.active { display: flex; }
-    .hero-mine { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; }
-    .mine-wrap { position: relative; width: 224px; height: 224px; display: flex; align-items: center; justify-content: center; }
-    .mine-btn { position: relative; width: 204px; height: 204px; border-radius: 50%; border: 2px solid rgba(125, 211, 252, 0.55); background: radial-gradient(circle at 35% 25%, rgba(56, 189, 248, 0.28), transparent 58%), linear-gradient(160deg, #16233f, #070b14 78%); color: var(--text); cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
+
+    .hero-mine { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; }
+    .mine-wrap { position: relative; width: 214px; height: 214px; display: flex; align-items: center; justify-content: center; }
+    .mine-btn {
+      width: 196px; height: 196px; border-radius: 50%;
+      border: 2px solid rgba(125, 211, 252, 0.55);
+      background: radial-gradient(circle at 35% 25%, rgba(56, 189, 248, 0.28), transparent 58%), linear-gradient(160deg, #16233f, #070b14 78%);
+      color: var(--text); cursor: pointer;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+      box-shadow: 0 14px 36px rgba(2, 6, 23, 0.75);
+      transition: transform 0.06s ease;
+    }
     .mine-btn:active { transform: scale(0.94); }
-    .mine-icon { font-size: 28px; }
-    .mine-title { font-size: 18px; font-weight: 800; }
-    .mine-sub { font-size: 12px; font-weight: 700; color: #7dd3fc; background: rgba(56, 189, 248, 0.12); padding: 3px 10px; border-radius: 999px; }
-    .float-gain { position: absolute; pointer-events: none; font-weight: 800; font-size: 13px; color: #7dd3fc; animation: floatUp 0.72s ease-out forwards; }
-    @keyframes floatUp { 0% { opacity: 1; transform: translateY(0); } 100% { opacity: 0; transform: translateY(-76px); } }
-    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 14px 15px; }
+    .mine-title { font-size: 17px; font-weight: 800; letter-spacing: 0.05em; }
+    .mine-sub { font-size: 11px; font-weight: 700; color: #7dd3fc; background: rgba(56, 189, 248, 0.14); padding: 3px 9px; border-radius: 999px; }
+    .float-gain { position: absolute; pointer-events: none; font-weight: 800; font-size: 12px; color: #7dd3fc; animation: floatUp 0.72s ease-out forwards; }
+    @keyframes floatUp { 0% { opacity: 1; transform: translateY(0); } 100% { opacity: 0; transform: translateY(-72px); } }
+
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 17px; padding: 13px 14px; }
     .energy-card { width: 100%; max-width: 390px; }
-    .energy-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; }
-    .energy-track { height: 10px; border-radius: 999px; background: rgba(2, 6, 23, 0.85); overflow: hidden; }
-    .energy-fill { height: 100%; width: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--cyan), var(--indigo)); transition: width 0.22s ease; }
-    .upgrade-card { background: rgba(18, 27, 46, 0.88); border: 1px solid var(--border); border-radius: 18px; padding: 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-    .upgrade-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .upgrade-title { font-weight: 800; font-size: 15px; }
-    .count-pill { font-size: 11px; font-weight: 700; color: #cbd5e1; background: rgba(148, 163, 184, 0.14); padding: 2px 8px; border-radius: 999px; }
-    .upgrade-desc { font-size: 12px; color: var(--muted); margin-top: 4px; }
-    .upgrade-bonus { font-size: 11px; color: #7dd3fc; margin-top: 7px; font-weight: 700; }
-    .buy-btn { border: none; border-radius: 13px; padding: 12px 14px; background: linear-gradient(135deg, var(--usdt), #047857); color: #ffffff; font-weight: 800; font-size: 12px; cursor: pointer; white-space: nowrap; }
-    .check-box { display: none; flex-direction: column; gap: 9px; background: rgba(38, 161, 123, 0.14); border: 1px solid rgba(52, 211, 153, 0.38); border-radius: 16px; padding: 13px; font-size: 13px; }
-    .check-btn { border: none; border-radius: 11px; padding: 10px 12px; background: #38bdf8; color: #04101d; font-weight: 800; font-size: 13px; cursor: pointer; }
-    .section-title { font-weight: 800; font-size: 15px; }
-    .ref-top { display: flex; justify-content: space-between; align-items: center; }
-    .ref-counter { font-size: 14px; font-weight: 800; color: var(--cyan); }
-    .ref-link-box { background: rgba(2, 6, 23, 0.75); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; font-size: 12px; color: #93c5fd; word-break: break-all; margin-top: 10px; }
-    .sec-btn { width: 100%; margin-top: 10px; border: 1px solid var(--border-hi); border-radius: 12px; padding: 11px; background: rgba(56, 189, 248, 0.12); color: #e0f2fe; font-weight: 700; font-size: 13px; cursor: pointer; }
-    .input-field { width: 100%; margin-top: 10px; background: rgba(2, 6, 23, 0.75); border: 1px solid var(--border); border-radius: 12px; padding: 12px 13px; color: var(--text); font-size: 14px; }
-    .withdraw-btn { width: 100%; margin-top: 12px; border: none; border-radius: 13px; padding: 13px; background: linear-gradient(135deg, #38bdf8, #4f46e5); color: #ffffff; font-weight: 800; font-size: 14px; cursor: pointer; }
-    .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
-    .ok-tag { color: var(--emerald); font-weight: 700; }
-    .warn-tag { color: var(--amber); font-weight: 700; }
+    .energy-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 7px; font-weight: 600; }
+    .bar { height: 9px; border-radius: 999px; background: rgba(2, 6, 23, 0.85); overflow: hidden; }
+    .fill { height: 100%; width: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--cyan), var(--indigo)); transition: width 0.2s; }
+
+    .item-card { background: rgba(18, 27, 46, 0.88); border: 1px solid var(--border); border-radius: 16px; padding: 12px 13px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .item-title { font-weight: 800; font-size: 14px; }
+    .badge { font-size: 10px; font-weight: 700; color: #cbd5e1; background: rgba(148, 163, 184, 0.16); padding: 2px 7px; border-radius: 999px; margin-left: 6px; }
+    .item-desc { font-size: 11px; color: var(--muted); margin-top: 3px; }
+    .item-stat { font-size: 11px; color: #7dd3fc; font-weight: 700; margin-top: 5px; }
+
+    .btn-gram { border: none; border-radius: 12px; padding: 10px 12px; background: linear-gradient(135deg, #38bdf8, #2563eb); color: #fff; font-weight: 800; font-size: 11px; cursor: pointer; white-space: nowrap; }
+    .btn-usdt { border: none; border-radius: 12px; padding: 10px 12px; background: linear-gradient(135deg, var(--usdt), #047857); color: #fff; font-weight: 800; font-size: 11px; cursor: pointer; white-space: nowrap; }
+    .btn-sec { width: 100%; margin-top: 9px; border: 1px solid var(--border-hi); border-radius: 12px; padding: 10px; background: rgba(56, 189, 248, 0.12); color: #e0f2fe; font-weight: 700; font-size: 12px; cursor: pointer; }
+    .btn-main { width: 100%; margin-top: 10px; border: none; border-radius: 12px; padding: 12px; background: linear-gradient(135deg, #38bdf8, #4f46e5); color: #fff; font-weight: 800; font-size: 13px; cursor: pointer; }
+
+    .donate-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 8px; }
+    .donate-preset { border: 1px solid rgba(52, 211, 153, 0.35); background: rgba(38, 161, 123, 0.14); color: #a7f3d0; border-radius: 12px; padding: 12px; font-weight: 800; font-size: 13px; cursor: pointer; }
+
+    .input { width: 100%; margin-top: 8px; background: rgba(2, 6, 23, 0.75); border: 1px solid var(--border); border-radius: 11px; padding: 11px 12px; color: var(--text); font-size: 13px; }
+    .ref-box { background: rgba(2, 6, 23, 0.75); border: 1px solid var(--border); border-radius: 11px; padding: 9px 11px; font-size: 11px; color: #93c5fd; word-break: break-all; margin-top: 8px; }
+    .hint { font-size: 11px; color: var(--muted); margin-top: 5px; line-height: 1.4; }
+    .ok { color: var(--emerald); font-weight: 700; }
+    .warn { color: var(--amber); font-weight: 700; }
+    .check-box { display: none; flex-direction: column; gap: 8px; background: rgba(38, 161, 123, 0.14); border: 1px solid rgba(52, 211, 153, 0.35); border-radius: 14px; padding: 11px; font-size: 12px; }
   </style>
 </head>
 <body>
   <div class="header-card">
     <div class="header-top">
-      <div class="brand"><span class="live-dot"></span><span>GRAM MINER</span></div>
-      <div class="auto-badge mono" id="autoBadge">+0.0000001/с</div>
+      <div class="brand"><span class="dot"></span><span>GRAM MINER</span></div>
+      <div class="auto-pill mono" id="autoBadge">+0.0000001/с</div>
     </div>
-    <div class="balance-main mono"><span id="gramBalance">0.0000000</span><span class="balance-unit">GRAM</span></div>
-    <div class="metrics-strip">
-      <div class="metric-item"><div class="metric-k">Сила тапа</div><div class="metric-v mono" id="tapRate">+0.0000001</div></div>
-      <div class="metric-item"><div class="metric-k">Рефералы</div><div class="metric-v mono" id="headerRefs">0 / 15</div></div>
+    <div class="bal-row mono"><span id="gramBalance">0.0000000</span><span class="bal-unit">GRAM</span></div>
+    <div class="metrics">
+      <div class="metric"><div class="metric-l">Клик</div><div class="metric-v mono" id="tapRate">+0.0000001</div></div>
+      <div class="metric"><div class="metric-l">Рефералы</div><div class="metric-v mono" id="headerRefs">0 / 15</div></div>
     </div>
   </div>
 
   <div class="tabs">
-    <button class="tab-btn active" data-tab="mine">⛏ Майнинг</button>
-    <button class="tab-btn" data-tab="usdt">💎 Бусты</button>
-    <button class="tab-btn" data-tab="ref">👥 Рефы / Вывод</button>
+    <button class="tab-btn active" data-tab="mine">⛏ Шахта</button>
+    <button class="tab-btn" data-tab="boosts">🚀 Прокачка</button>
+    <button class="tab-btn" data-tab="ref">💸 Вывод</button>
+    <button class="tab-btn" data-tab="donate">💚 Донат</button>
   </div>
 
   <div class="panel active" id="panel-mine">
     <div class="hero-mine">
       <div class="mine-wrap" id="mineWrap">
         <button class="mine-btn" id="mineBtn">
-          <span class="mine-icon">⛏</span>
+          <span style="font-size:26px;">⛏</span>
           <span class="mine-title">ДОБЫТЬ</span>
           <span class="mine-sub mono" id="mineSub">+0.0000001</span>
         </button>
       </div>
       <div class="card energy-card">
-        <div class="energy-head"><span>⚡ Энергия ядра</span><span class="mono" id="energyText">0 / 0</span></div>
-        <div class="energy-track"><div class="energy-fill" id="energyFill"></div></div>
+        <div class="energy-head"><span>⚡ Энергия</span><span class="mono" id="energyText">0 / 0</span></div>
+        <div class="bar"><div class="fill" id="energyFill"></div></div>
       </div>
     </div>
   </div>
 
-  <div class="panel" id="panel-usdt">
+  <div class="panel" id="panel-boosts">
     <div class="check-box" id="pendingInvoiceBox">
       <div id="pendingInvoiceText">Счёт создан. Оплатите в CryptoBot и нажмите «Проверить оплату».</div>
-      <button class="check-btn" id="checkInvoiceBtn">Проверить оплату</button>
+      <button class="btn-gram" id="checkInvoiceBtn">Проверить оплату</button>
     </div>
-    <div id="upgradesList" style="display:flex; flex-direction:column; gap:10px;"></div>
+    <div style="font-size:12px; font-weight:800; color:#bae6fd;">Прокачка за GRAM</div>
+    <div id="gramUpgradesList" style="display:flex; flex-direction:column; gap:8px;"></div>
+    <div style="font-size:12px; font-weight:800; color:#6ee7b7; margin-top:4px;">Ускорители за USDT</div>
+    <div id="usdtUpgradesList" style="display:flex; flex-direction:column; gap:8px;"></div>
   </div>
 
   <div class="panel" id="panel-ref">
     <div class="card">
-      <div class="ref-top">
-        <div class="section-title">Реферальная программа</div>
-        <div class="ref-counter mono" id="refProgress">0 / 15</div>
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-weight:800; font-size:14px;">Рефералы</span>
+        <span class="mono" style="color:var(--cyan); font-weight:800;" id="refProgress">0 / 15</span>
       </div>
-      <div class="hint">Пригласите минимум <b>15 друзей</b>, чтобы открыть доступ к выводу GRAM.</div>
-      <div class="energy-track" style="margin-top:10px;"><div class="energy-fill" id="refFill" style="width:0%;"></div></div>
-      <div class="ref-link-box mono" id="refLinkBox">Загрузка ссылки...</div>
-      <button class="sec-btn" id="copyRefBtn">Скопировать реферальную ссылку</button>
+      <div class="hint">Для вывода нужно <b>50 GRAM</b> и минимум <b>15 друзей</b>.</div>
+      <div class="bar" style="margin-top:8px;"><div class="fill" id="refFill" style="width:0%;"></div></div>
+      <div class="ref-box mono" id="refLinkBox">Загрузка ссылки...</div>
+      <button class="btn-sec" id="copyRefBtn">Скопировать реферальную ссылку</button>
     </div>
 
     <div class="card">
-      <div class="section-title">Вывод GRAM</div>
-      <div class="hint" id="withdrawReqStatus">Минимум: 50 GRAM и 15 друзей.</div>
-      <input class="input-field mono" id="withdrawAmount" type="number" step="0.0000001" min="50" placeholder="Сумма GRAM (от 50)" />
-      <input class="input-field" id="withdrawDest" type="text" placeholder="Кошелёк или @username для вывода" />
-      <button class="withdraw-btn" id="withdrawBtn">Отправить заявку на вывод</button>
+      <div style="font-weight:800; font-size:14px;">Заявка на вывод (через админа)</div>
+      <div class="hint" id="withdrawStatus">Проверка условий...</div>
+      <input class="input mono" id="withdrawAmount" type="number" step="0.0000001" min="50" placeholder="Сумма GRAM (от 50)" />
+      <input class="input" id="withdrawDest" type="text" placeholder="Кошелёк или @username" />
+      <button class="btn-main" id="withdrawBtn">Отправить заявку администратору</button>
+    </div>
+  </div>
+
+  <div class="panel" id="panel-donate">
+    <div class="card">
+      <div style="font-weight:800; font-size:14px;">Поддержать разработчика (USDT)</div>
+      <div class="hint">Выберите сумму или введите свою. Счёт откроется через Crypto Pay на кошелёк администратора.</div>
+      <div class="donate-grid">
+        <button class="donate-preset mono" data-amt="1">1 USDT</button>
+        <button class="donate-preset mono" data-amt="3">3 USDT</button>
+        <button class="donate-preset mono" data-amt="5">5 USDT</button>
+        <button class="donate-preset mono" data-amt="10">10 USDT</button>
+      </div>
+      <input class="input mono" id="customDonate" type="number" step="0.1" min="0.1" placeholder="Своя сумма в USDT (например, 2.5)" />
+      <button class="btn-usdt" style="width:100%; margin-top:10px; padding:12px;" id="sendCustomDonate">Создать счёт на донат</button>
     </div>
   </div>
 
@@ -481,10 +597,16 @@ HTML_PAGE = """<!DOCTYPE html>
     const API_URL = window.location.origin;
     const initData = tg.initData || "";
 
-    const UPGRADES = [
-      { id: "rig_mk1", title: "ASIC Rig v1", desc: "Увеличивает клик, автомайнинг и запас энергии", price: 1.0, addPower: "+0.0000005", addAuto: "+0.0000005", addEnergy: "+500" },
-      { id: "overclock_core", title: "Overclock Core", desc: "Ускоряет ручную и пассивную добычу GRAM", price: 3.5, addPower: "+0.0000025", addAuto: "+0.0000020", addEnergy: "+1000" },
-      { id: "quantum_cluster", title: "Quantum Cluster", desc: "Топовый кластер добычи GRAM и батарея", price: 10.0, addPower: "+0.0000100", addAuto: "+0.0000080", addEnergy: "+2500" }
+    const GRAM_ITEMS = [
+      { id: "drill_tap", title: "Алмазный бур", desc: "Повышает добычу за клик", bonus: "+0.0000001 к клику" },
+      { id: "auto_rig", title: "Авто-ферма GRAM", desc: "Повышает пассивную добычу", bonus: "+0.0000001/сек" },
+      { id: "core_cell", title: "Ёмкость ядра", desc: "Увеличивает макс. энергию", bonus: "+250 энергии" }
+    ];
+
+    const USDT_ITEMS = [
+      { id: "rig_mk1", title: "ASIC Rig v1", desc: "Клик +0.0000005 • Авто +0.0000005/с • +500⚡", price: 1.0 },
+      { id: "overclock_core", title: "Overclock Core", desc: "Клик +0.0000025 • Авто +0.0000020/с • +1000⚡", price: 3.5 },
+      { id: "quantum_cluster", title: "Quantum Cluster", desc: "Клик +0.0000100 • Авто +0.0000080/с • +2500⚡", price: 10.0 }
     ];
 
     let state = null;
@@ -501,38 +623,56 @@ HTML_PAGE = """<!DOCTYPE html>
       });
     });
 
-    function spawnFloatingText(x, y, text) {
+    function spawnGain(x, y, txt) {
       const el = document.createElement("div");
       el.className = "float-gain mono";
-      el.textContent = text;
+      el.textContent = txt;
       el.style.left = `${x}px`;
       el.style.top = `${y}px`;
       document.getElementById("mineWrap").appendChild(el);
       setTimeout(() => el.remove(), 720);
     }
 
-    function renderUpgrades() {
+    function renderBoosts() {
       if (!state) return;
-      const list = document.getElementById("upgradesList");
-      list.innerHTML = "";
-      UPGRADES.forEach(u => {
-        const count = (state.upgrades && state.upgrades[u.id]) || 0;
+      const gList = document.getElementById("gramUpgradesList");
+      gList.innerHTML = "";
+      GRAM_ITEMS.forEach(item => {
+        const lvl = (state.levels && state.levels[item.id]) || 0;
+        const cost = (state.gram_costs && state.gram_costs[item.id]) || 0.00005;
         const card = document.createElement("div");
-        card.className = "upgrade-card";
+        card.className = "item-card";
         card.innerHTML = `
           <div>
-            <div class="upgrade-head"><span class="upgrade-title">${u.title}</span><span class="count-pill mono">x${count}</span></div>
-            <div class="upgrade-desc">${u.desc}</div>
-            <div class="upgrade-bonus mono">Клик ${u.addPower} • Авто ${u.addAuto}/с • Энергия ${u.addEnergy}</div>
+            <div class="item-title">${item.title}<span class="badge mono">ур. ${lvl}</span></div>
+            <div class="item-desc">${item.desc}</div>
+            <div class="item-stat mono">${item.bonus}</div>
           </div>
-          <button class="buy-btn mono" data-id="${u.id}">${u.price.toFixed(2)} USDT</button>
+          <button class="btn-gram mono">${Number(cost).toFixed(7)}<br/>GRAM</button>
         `;
-        card.querySelector(".buy-btn").addEventListener("click", () => startUsdtPurchase(u.id));
-        list.appendChild(card);
+        card.querySelector("button").addEventListener("click", () => buyGramUpgrade(item.id));
+        gList.appendChild(card);
+      });
+
+      const uList = document.getElementById("usdtUpgradesList");
+      uList.innerHTML = "";
+      USDT_ITEMS.forEach(item => {
+        const cnt = (state.upgrades && state.upgrades[item.id]) || 0;
+        const card = document.createElement("div");
+        card.className = "item-card";
+        card.innerHTML = `
+          <div>
+            <div class="item-title">${item.title}<span class="badge mono">x${cnt}</span></div>
+            <div class="item-desc">${item.desc}</div>
+          </div>
+          <button class="btn-usdt mono">${item.price.toFixed(2)} USDT</button>
+        `;
+        card.querySelector("button").addEventListener("click", () => startUsdtUpgrade(item.id));
+        uList.appendChild(card);
       });
     }
 
-    function renderRefAndWithdraw() {
+    function renderRefWithdraw() {
       if (!state) return;
       const refs = Number(state.referrals_count || 0);
       const reqRefs = Number(state.required_referrals || 15);
@@ -541,14 +681,14 @@ HTML_PAGE = """<!DOCTYPE html>
 
       document.getElementById("refProgress").textContent = `${refs} / ${reqRefs}`;
       document.getElementById("headerRefs").textContent = `${refs} / ${reqRefs}`;
-      document.getElementById("refFill").style.width = `${Math.max(0, Math.min(100, (refs / Math.max(1, reqRefs)) * 100))}%`;
+      document.getElementById("refFill").style.width = `${Math.min(100, (refs / reqRefs) * 100)}%`;
       document.getElementById("refLinkBox").textContent = `https://t.me/${botUsername}?start=ref_${state.user_id}`;
 
       const refsOk = refs >= reqRefs;
       const balOk = bal >= minW;
-      document.getElementById("withdrawReqStatus").innerHTML =
-        `Минимум: <b>${minW} GRAM</b> (<span class="mono ${balOk ? "ok-tag" : "warn-tag"}">${bal.toFixed(2)}</span>) • ` +
-        `Друзей: <b>${reqRefs}</b> (<span class="mono ${refsOk ? "ok-tag" : "warn-tag"}">${refs}/${reqRefs}</span>)`;
+      document.getElementById("withdrawStatus").innerHTML =
+        `Баланс: <span class="mono ${balOk ? "ok" : "warn"}">${bal.toFixed(2)}</span> / ${minW} GRAM • ` +
+        `Друзья: <span class="mono ${refsOk ? "ok" : "warn"}">${refs}</span> / ${reqRefs}`;
     }
 
     function render() {
@@ -561,8 +701,8 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("mineSub").textContent = `+${tapStr}`;
       document.getElementById("energyText").textContent = `${state.energy} / ${state.max_energy}`;
       document.getElementById("energyFill").style.width = `${Math.max(0, Math.min(100, (state.energy / Math.max(1, state.max_energy)) * 100))}%`;
-      renderUpgrades();
-      renderRefAndWithdraw();
+      renderBoosts();
+      renderRefWithdraw();
     }
 
     async function loadMeta() {
@@ -571,7 +711,7 @@ HTML_PAGE = """<!DOCTYPE html>
         if (res.ok) {
           const m = await res.json();
           if (m.bot_username) botUsername = m.bot_username;
-          renderRefAndWithdraw();
+          renderRefWithdraw();
         }
       } catch (e) {}
     }
@@ -597,11 +737,10 @@ HTML_PAGE = """<!DOCTYPE html>
       state.energy -= 1;
       state.balance = Number(state.balance) + Number(state.tap_power);
       pendingTaps += 1;
-
       const rect = document.getElementById("mineWrap").getBoundingClientRect();
-      const x = (e.clientX || rect.left + rect.width / 2) - rect.left + (Math.random() * 44 - 22);
-      const y = (e.clientY || rect.top + rect.height / 2) - rect.top - 16;
-      spawnFloatingText(x, y, `+${Number(state.tap_power).toFixed(7)}`);
+      const x = (e.clientX || rect.left + rect.width / 2) - rect.left + (Math.random() * 40 - 20);
+      const y = (e.clientY || rect.top + rect.height / 2) - rect.top - 14;
+      spawnGain(x, y, `+${Number(state.tap_power).toFixed(7)}`);
       render();
     });
 
@@ -622,16 +761,31 @@ HTML_PAGE = """<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ init_data: initData, taps: sendCount })
         });
-        if (res.ok) {
-          state = await res.json();
-          render();
-        }
+        if (res.ok) { state = await res.json(); render(); }
       } else if (state) {
         await loadState();
       }
     }, 2000);
 
-    async function startUsdtPurchase(upgradeId) {
+    async function buyGramUpgrade(upgradeId) {
+      const res = await fetch(`${API_URL}/api/buy-gram-upgrade`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, upgrade_id: upgradeId })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Недостаточно GRAM");
+      state = data;
+      render();
+    }
+
+    function openPayUrl(url) {
+      if (!url) return;
+      if (tg.openTelegramLink && url.startsWith("https://t.me/")) tg.openTelegramLink(url);
+      else tg.openLink(url);
+    }
+
+    async function startUsdtUpgrade(upgradeId) {
       const res = await fetch(`${API_URL}/api/create-usdt-invoice`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -639,21 +793,33 @@ HTML_PAGE = """<!DOCTYPE html>
       });
       const data = await res.json();
       if (!res.ok) return tg.showAlert(data.detail || "Ошибка создания счёта");
-
       activeInvoiceId = String(data.invoice_id);
       document.getElementById("pendingInvoiceBox").style.display = "flex";
       document.getElementById("pendingInvoiceText").textContent =
         `Счёт #${activeInvoiceId} на ${data.amount_usdt} USDT создан. Оплатите и нажмите «Проверить оплату».`;
-
-      const payUrl = data.bot_invoice_url || data.pay_url;
-      if (payUrl) {
-        if (tg.openTelegramLink && payUrl.startsWith("https://t.me/")) {
-          tg.openTelegramLink(payUrl);
-        } else {
-          tg.openLink(payUrl);
-        }
-      }
+      openPayUrl(data.bot_invoice_url || data.pay_url);
     }
+
+    async function createDonate(amountUsdt) {
+      const res = await fetch(`${API_URL}/api/create-donate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, amount_usdt: amountUsdt })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Ошибка создания доната");
+      openPayUrl(data.bot_invoice_url || data.pay_url);
+    }
+
+    document.querySelectorAll(".donate-preset").forEach(btn => {
+      btn.addEventListener("click", () => createDonate(parseFloat(btn.dataset.amt)));
+    });
+
+    document.getElementById("sendCustomDonate").addEventListener("click", () => {
+      const amt = parseFloat(document.getElementById("customDonate").value);
+      if (isNaN(amt) || amt < 0.1) return tg.showAlert("Минимальный донат — 0.1 USDT");
+      createDonate(amt);
+    });
 
     document.getElementById("checkInvoiceBtn").addEventListener("click", async () => {
       if (!activeInvoiceId) return;
@@ -669,28 +835,23 @@ HTML_PAGE = """<!DOCTYPE html>
         document.getElementById("pendingInvoiceBox").style.display = "none";
         state = data.user;
         render();
-        tg.showAlert("Оплата подтверждена! Улучшение активировано.");
+        tg.showAlert("Оплата подтверждена!");
       } else {
-        tg.showAlert(`Статус счёта: ${data.status}. Завершите оплату в CryptoBot.`);
+        tg.showAlert(`Статус: ${data.status}`);
       }
     });
 
     document.getElementById("copyRefBtn").addEventListener("click", async () => {
       const text = document.getElementById("refLinkBox").textContent;
-      try {
-        await navigator.clipboard.writeText(text);
-        tg.showAlert("Реферальная ссылка скопирована!");
-      } catch (e) {
-        tg.showAlert(text);
-      }
+      try { await navigator.clipboard.writeText(text); tg.showAlert("Ссылка скопирована!"); }
+      catch (e) { tg.showAlert(text); }
     });
 
     document.getElementById("withdrawBtn").addEventListener("click", async () => {
       const amount = parseFloat(document.getElementById("withdrawAmount").value);
       const dest = document.getElementById("withdrawDest").value.trim();
-      if (isNaN(amount) || amount < 50) return tg.showAlert("Минимальная сумма вывода — 50 GRAM");
+      if (isNaN(amount) || amount < 50) return tg.showAlert("Минимум для вывода — 50 GRAM");
       if (!dest) return tg.showAlert("Укажите кошелёк или @username");
-
       const res = await fetch(`${API_URL}/api/withdraw`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -698,12 +859,11 @@ HTML_PAGE = """<!DOCTYPE html>
       });
       const data = await res.json();
       if (!res.ok) return tg.showAlert(data.detail || "Ошибка вывода");
-
       state = data.user;
       document.getElementById("withdrawAmount").value = "";
       document.getElementById("withdrawDest").value = "";
       render();
-      tg.showAlert(`Заявка #${data.withdrawal_id} на вывод ${amount} GRAM создана!`);
+      tg.showAlert(`Заявка #${data.withdrawal_id} отправлена администратору!`);
     });
 
     loadMeta();
@@ -774,8 +934,41 @@ def api_mine(payload: TapPayload):
     return get_user_dict(uid)
 
 
+@app.post("/api/buy-gram-upgrade")
+def api_buy_gram_upgrade(payload: GramUpgradePayload):
+    up = GRAM_UPGRADES.get(payload.upgrade_id)
+    if not up:
+        raise HTTPException(status_code=404, detail="Улучшение не найдено")
+
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    user = sync_user(uid, uname)
+
+    levels = dict(user["levels"] or {})
+    cur_lvl = int(levels.get(up["id"], 0))
+    cost = calc_gram_upgrade_cost(up, cur_lvl)
+
+    if float(user["balance"]) < cost:
+        raise HTTPException(status_code=400, detail=f"Нужно {cost:.7f} GRAM")
+
+    new_bal = round(float(user["balance"]) - cost, 10)
+    new_power = round(float(user["tap_power"]) + float(up["add_power"]), 10)
+    new_auto = round(float(user["auto_per_sec"]) + float(up["add_auto"]), 10)
+    new_max_e = int(user["max_energy"]) + int(up["add_energy"])
+    levels[up["id"]] = cur_lvl + 1
+
+    cur.execute(
+        """UPDATE users
+           SET balance = ?, tap_power = ?, auto_per_sec = ?, max_energy = ?, energy = ?, levels_json = ?
+           WHERE user_id = ?""",
+        (new_bal, new_power, new_auto, new_max_e, float(new_max_e), json.dumps(levels), uid),
+    )
+    conn.commit()
+    return get_user_dict(uid)
+
+
 @app.post("/api/withdraw")
-def api_withdraw(payload: WithdrawPayload):
+async def api_withdraw(payload: WithdrawPayload):
     data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
     uid, uname = extract_user_id(data)
     user = sync_user(uid, uname)
@@ -791,7 +984,7 @@ def api_withdraw(payload: WithdrawPayload):
             detail=f"Нужно пригласить минимум {REQUIRED_REFERRALS} друзей (сейчас: {refs})",
         )
     if amount < MIN_WITHDRAW_GRAM:
-        raise HTTPException(status_code=400, detail=f"Минимальная сумма вывода — {MIN_WITHDRAW_GRAM} GRAM")
+        raise HTTPException(status_code=400, detail=f"Минимум для вывода — {MIN_WITHDRAW_GRAM} GRAM")
     if bal < amount:
         raise HTTPException(status_code=400, detail="Недостаточно GRAM на балансе")
     if len(dest) < 3:
@@ -804,9 +997,33 @@ def api_withdraw(payload: WithdrawPayload):
            VALUES (?, ?, ?, 'pending', ?)""",
         (uid, amount, dest, time.time()),
     )
-    withdrawal_id = cur.lastrowid
+    wid = cur.lastrowid
     conn.commit()
-    return {"ok": True, "withdrawal_id": withdrawal_id, "user": get_user_dict(uid)}
+
+    if ADMIN_ID:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ Одобрить", callback_data=f"wd_ok:{wid}"),
+                    InlineKeyboardButton(text="❌ Отклонить", callback_data=f"wd_no:{wid}"),
+                ]
+            ]
+        )
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"📤 <b>Новая заявка на вывод #{wid}</b>\n"
+                f"Игрок: <code>{uid}</code> (@{uname or 'без_ника'})\n"
+                f"Сумма: <b>{amount:.7f} GRAM</b>\n"
+                f"Реквизиты: <code>{dest}</code>\n"
+                f"Рефералов: <b>{refs}</b>",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    return {"ok": True, "withdrawal_id": wid, "user": get_user_dict(uid)}
 
 
 @app.post("/api/create-usdt-invoice")
@@ -826,13 +1043,13 @@ async def api_create_usdt_invoice(payload: CreateInvoicePayload):
             "asset": "USDT",
             "amount": str(amount),
             "description": f"Gram Miner: {up['title']}",
-            "payload": json.dumps({"user_id": uid, "upgrade_id": up["id"]}),
+            "payload": json.dumps({"user_id": uid, "kind": "upgrade", "item_id": up["id"]}),
         },
     )
     invoice_id = str(inv["invoice_id"])
     cur.execute(
-        """INSERT OR REPLACE INTO invoices (invoice_id, user_id, upgrade_id, amount_usdt, status, fulfilled, created_at)
-           VALUES (?, ?, ?, ?, ?, 0, ?)""",
+        """INSERT OR REPLACE INTO invoices (invoice_id, user_id, kind, item_id, amount_usdt, status, fulfilled, created_at)
+           VALUES (?, ?, 'upgrade', ?, ?, ?, 0, ?)""",
         (invoice_id, uid, up["id"], amount, inv.get("status", "active"), time.time()),
     )
     conn.commit()
@@ -843,6 +1060,41 @@ async def api_create_usdt_invoice(payload: CreateInvoicePayload):
         "bot_invoice_url": inv.get("bot_invoice_url"),
         "pay_url": inv.get("pay_url"),
         "status": inv.get("status"),
+    }
+
+
+@app.post("/api/create-donate")
+async def api_create_donate(payload: DonatePayload):
+    amount = round(float(payload.amount_usdt), 2)
+    if amount < 0.1:
+        raise HTTPException(status_code=400, detail="Минимальный донат — 0.1 USDT")
+
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    sync_user(uid, uname)
+
+    inv = await cryptopay_request(
+        "createInvoice",
+        {
+            "asset": "USDT",
+            "amount": str(amount),
+            "description": f"Донат автору Gram Miner от @{uname or uid}",
+            "payload": json.dumps({"user_id": uid, "kind": "donate"}),
+        },
+    )
+    invoice_id = str(inv["invoice_id"])
+    cur.execute(
+        """INSERT OR REPLACE INTO invoices (invoice_id, user_id, kind, item_id, amount_usdt, status, fulfilled, created_at)
+           VALUES (?, ?, 'donate', 'donation', ?, ?, 0, ?)""",
+        (invoice_id, uid, amount, inv.get("status", "active"), time.time()),
+    )
+    conn.commit()
+
+    return {
+        "invoice_id": invoice_id,
+        "amount_usdt": amount,
+        "bot_invoice_url": inv.get("bot_invoice_url"),
+        "pay_url": inv.get("pay_url"),
     }
 
 
@@ -867,7 +1119,7 @@ async def api_check_usdt_invoice(payload: CheckInvoicePayload):
 
     status = items[0].get("status")
     if status == "paid":
-        apply_paid_upgrade(str(payload.invoice_id))
+        apply_paid_invoice(str(payload.invoice_id))
         return {"paid": True, "status": "paid", "user": get_user_dict(uid)}
 
     return {"paid": False, "status": status}
@@ -888,7 +1140,7 @@ async def webhook_cryptopay(request: Request):
         inv_payload = body.get("payload") or {}
         inv_id = inv_payload.get("invoice_id")
         if inv_id is not None:
-            apply_paid_upgrade(str(inv_id))
+            apply_paid_invoice(str(inv_id))
     return {"ok": True}
 
 
@@ -930,6 +1182,50 @@ async def cmd_start(message: Message):
         reply_markup=kb,
         parse_mode="HTML",
     )
+
+
+@dp.callback_query(F.data.startswith("wd_ok:") | F.data.startswith("wd_no:"))
+async def cb_withdraw_decision(call: CallbackQuery):
+    if ADMIN_ID and call.from_user.id != ADMIN_ID:
+        await call.answer("Нет прав администратора", show_alert=True)
+        return
+
+    action, wid_str = call.data.split(":", 1)
+    wid = int(wid_str)
+    cur.execute("SELECT user_id, amount_gram, status FROM withdrawals WHERE id = ?", (wid,))
+    row = cur.fetchone()
+    if not row:
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+
+    uid, amt, status = int(row[0]), float(row[1]), str(row[2])
+    if status != "pending":
+        await call.answer(f"Заявка уже обработана ({status})", show_alert=True)
+        return
+
+    if action == "wd_ok":
+        cur.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (wid,))
+        conn.commit()
+        try:
+            await bot.send_message(uid, f"✅ Ваша заявка на вывод <b>{amt:.7f} GRAM</b> одобрена!", parse_mode="HTML")
+        except Exception:
+            pass
+        await call.message.edit_text((call.message.text or "") + "\n\n✅ <b>ОДОБРЕНО</b>", parse_mode="HTML")
+        await call.answer("Одобрено")
+    else:
+        cur.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", (wid,))
+        cur.execute("UPDATE users SET balance = ROUND(balance + ?, 10) WHERE user_id = ?", (amt, uid))
+        conn.commit()
+        try:
+            await bot.send_message(
+                uid,
+                f"❌ Заявка на вывод <b>{amt:.7f} GRAM</b> отклонена. Средства возвращены на баланс.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        await call.message.edit_text((call.message.text or "") + "\n\n❌ <b>ОТКЛОНЕНО (средства возвращены)</b>", parse_mode="HTML")
+        await call.answer("Отклонено, баланс возвращён")
 
 
 async def bot_loop():
