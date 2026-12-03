@@ -1,124 +1,4 @@
-import asyncio
-from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
-import hashlib
-import hmac
-import json
-import logging
-import os
-import random
-import sqlite3
-import time
-from urllib.parse import parse_qsl
-import uuid
-
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    Message,
-    ReplyKeyboardMarkup,
-    WebAppInfo,
-)
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
-import httpx
-
-try:
-    import psycopg2
-except ImportError:
-    psycopg2 = None
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("gram_miner")
-
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9248008736:AAH4CG2wd7-GvQIJWgdknT-yWcN0fOGPyNE").strip()
-WEBAPP_URL = (
-    os.getenv("WEBAPP_URL")
-    or os.getenv("RENDER_EXTERNAL_URL")
-    or "https://miner-g6xq.onrender.com"
-).strip().rstrip("/")
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-SQLITE_PATH = os.getenv("SQLITE_PATH", "miner_v6.db").strip()
-
-_admin_raw = os.getenv("ADMIN_ID", "8356690949").strip()
-ADMIN_ID = int(_admin_raw) if _admin_raw.isdigit() else 8356690949
-
-CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
-CRYPTO_TESTNET = os.getenv("CRYPTO_TESTNET", "true").lower() == "true"
-CRYPTO_API_BASE = (
-    "https://testnet-pay.crypt.bot/api"
-    if CRYPTO_TESTNET
-    else "https://pay.crypt.bot/api"
-)
-
-GRAM_PAY_ASSET = os.getenv("GRAM_PAY_ASSET", "USDT").strip().upper()
-_gram_rate_raw = os.getenv("GRAM_TO_PAY_ASSET_RATE", "1.0").strip().replace(",", ".")
-try:
-    GRAM_TO_PAY_ASSET_RATE = max(1e-9, float(_gram_rate_raw))
-except ValueError:
-    GRAM_TO_PAY_ASSET_RATE = 1.0
-
-PAYOUT_ASSET = os.getenv("PAYOUT_ASSET", "USDT").strip().upper()
-_payout_rate_raw = os.getenv("GRAM_TO_PAYOUT_RATE", "0").strip().replace(",", ".")
-try:
-    GRAM_TO_PAYOUT_RATE = max(0.0, float(_payout_rate_raw))
-except ValueError:
-    GRAM_TO_PAYOUT_RATE = 0.0
-
-TON_SENDER_MNEMONIC = os.getenv("TON_SENDER_MNEMONIC", "").strip()
-TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
-TONAPI_BASE = os.getenv("TONAPI_BASE", "https://tonapi.io").strip().rstrip("/")
-_ton_rate_raw = os.getenv("GRAM_TO_TON_RATE", "0").strip().replace(",", ".")
-try:
-    GRAM_TO_TON_RATE = max(0.0, float(_ton_rate_raw))
-except ValueError:
-    GRAM_TO_TON_RATE = 0.0
-
-RATE_REFRESH_INTERVAL_SEC = 60
-_live_rates_cache: dict = {
-    "usdt_usd": 0.9988,
-    "gram_usdt": GRAM_TO_PAY_ASSET_RATE,
-    "updated_at": 0.0,
-}
-
-BASE_TAP_POWER = 0.00000005
-BASE_AUTO_PER_SEC = 0.00000001
-MAX_ENERGY_BASE = 1000
-ENERGY_REGEN_PER_SEC = 1.0
-
-OFFLINE_CAP_SECONDS = 8 * 3600
-REFILL_COOLDOWN_SEC = 1800
-TURBO_DURATION_SEC = 20
-TURBO_COOLDOWN_SEC = 120
-TURBO_MULT = 3.0
-
-MAX_TAPS_PER_REQUEST = 25
-MAX_TAPS_PER_SEC = 14.0
-MIN_MINE_INTERVAL_SEC = 0.45
-MAX_BURST_WINDOW_SEC = 2.0
-
-SURGE_SPAWN_INTERVAL_SEC = 75
-SURGE_DURATION_SEC = 16
-SURGE_REWARD_GRAM = 0.000025
-
-GROUP_TRANSFER_FEE_RATE = 0.05
-GROUP_QUEST_TAPS_TARGET = 10000
-GROUP_QUEST_REWARD_GRAM = 0.0005
-
-MIN_WITHDRAW_GRAM = 50.0
-REQUIRED_REFERRALS = 15
-WITHDRAW_ENTRY_USDT = 1.0
-
-HEAT_PER_TAP = 2.2
-HEAT_COOL_PER_SEC = 3.5
-HEAT_COOL_COST_ENERGY = 60.0
-HEAT_OVERHEAT_PENALTY_ENERGY = 120.0
+_PENALTY_ENERGY = 120.0
 
 BOSS_MIN_CONTRIBUTION = 25
 BOSS_BASE_HP = 50000
@@ -1887,7 +1767,8 @@ HTML_PAGE = """<!DOCTYPE html>
       padding: 8px 2px;
       border-radius: 12px;
       font-weight: 800;
-      font-size: 9px;
+      font-size: 8.5px;
+      line-height: 1.25;
       cursor: pointer;
     }
     .tab-btn.active {
@@ -2104,7 +1985,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <button class="tab-btn" data-tab="farm">🚀 Ферма</button>
     <button class="tab-btn" data-tab="quests">🎯 Задачи</button>
     <button class="tab-btn" data-tab="groups">🛡️ Группы</button>
-    <button class="tab-btn" data-tab="ref">💰 Вывод</button>
+    <button class="tab-btn" data-tab="ref">💰 Вывод и пополнение</button>
     <button class="tab-btn" data-tab="profile">🌟 Профиль</button>
   </div>
 
@@ -2262,17 +2143,13 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="panel" id="panel-ref">
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center;">
-        <span style="font-weight:800; font-size:14px;">💎 Депозит и вывод GRAM</span>
+        <span style="font-weight:800; font-size:14px;">💎 Депозит GRAM</span>
         <span class="badge mono" id="gramBalBadge">0.000000 GRAM</span>
       </div>
       <div class="hint mono" id="gramStats">Депозиты: 0.000000 • Выводы: 0.000000 GRAM</div>
       <div class="hint mono" id="gramRateInfo">Курс: загрузка...</div>
       <input class="input mono" id="gramAmountInput" type="number" step="0.000001" placeholder="Сумма GRAM" />
-      <input class="input mono" id="gramAddressInput" type="text" placeholder="Адрес кошелька / ID для вывода GRAM" />
-      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px;">
-        <button type="button" class="btn-claim" id="gramDepositBtn">➕ Депозит GRAM</button>
-        <button type="button" class="btn-sec" style="margin-top:0;" id="gramWithdrawBtn">💸 Вывод GRAM</button>
-      </div>
+      <button type="button" class="btn-claim" style="width:100%; margin-top:8px;" id="gramDepositBtn">➕ Депозит GRAM</button>
     </div>
 
     <div class="card">
@@ -2682,9 +2559,6 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("gramRateInfo").textContent =
         `Курс: 1 GRAM ≈ ${rate} ${payAsset} • USDT/USD: ${usdtUsd.toFixed(4)} (обновление каждую минуту)`;
 
-      const gAddrEl = document.getElementById("gramAddressInput");
-      if (gAddrEl && !gAddrEl.value && state.gram_withdraw_address) gAddrEl.value = state.gram_withdraw_address;
-
       const refs = Number(state.referrals_count || 0);
       const reqRefs = Number(state.required_referrals || 15);
       const minW = Number(state.min_withdraw || 50);
@@ -3026,13 +2900,6 @@ HTML_PAGE = """<!DOCTYPE html>
       await loadState();
     });
 
-    document.getElementById("gramWithdrawBtn").addEventListener("click", async () => {
-      const amount_gram = parseFloat(document.getElementById("gramAmountInput").value);
-      const destination = document.getElementById("gramAddressInput").value.trim();
-      if (isNaN(amount_gram) || amount_gram <= 0) return tg.showAlert("Введите сумму GRAM больше нуля");
-      await postAction("/api/withdraw", { amount_gram, destination }, d => `Заявка #${d.withdrawal_id} отправлена!`);
-    });
-
     async function startServerInvoice(upgradeId) {
       const res = await fetch(`${API_URL}/api/create-server-invoice`, {
         method: "POST",
@@ -3257,7 +3124,7 @@ def api_claim_boss_reward(payload: AuthPayload):
 async def api_gram_action(payload: GramActionPayload):
     data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
     uid, uname = extract_user_id(data)
-    user = sync_user(uid, uname)
+    sync_user(uid, uname)
     act = (payload.action or "").strip().lower()
     amt = float(payload.amount or 0.0)
     if amt <= 0:
@@ -4080,3 +3947,4 @@ async def cb_withdraw_decision(call: CallbackQuery):
             pass
         await call.message.edit_text((call.message.text or "") + "\n\n❌ <b>ОТКЛОНЕНО</b>", parse_mode="HTML")
         await call.answer("Отклонено")
+    
