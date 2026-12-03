@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -9,7 +9,7 @@ import time
 from urllib.parse import parse_qsl
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -46,6 +46,16 @@ BASE_TAP_POWER = 0.00000005
 BASE_AUTO_PER_SEC = 0.00000001
 MAX_ENERGY_BASE = 1000
 ENERGY_REGEN_PER_SEC = 1.0
+
+OFFLINE_CAP_SECONDS = 8 * 3600
+REFILL_COOLDOWN_SEC = 1800
+TURBO_DURATION_SEC = 20
+TURBO_COOLDOWN_SEC = 120
+TURBO_MULT = 3.0
+
+GROUP_TRANSFER_FEE_RATE = 0.05
+GROUP_QUEST_TAPS_TARGET = 10000
+GROUP_QUEST_REWARD_GRAM = 0.0005
 
 MIN_WITHDRAW_GRAM = 50.0
 REQUIRED_REFERRALS = 15
@@ -427,7 +437,7 @@ class DBAdapter:
             withdraw_unlocked INTEGER DEFAULT 0,
             levels_json TEXT DEFAULT '{{}}',
             upgrades_json TEXT DEFAULT '{{}}',
-            claimed_quests_json TEXT DEFAULT '[]',
+            claimed_quests_json TEXT DEFAULT '{{}}',
             created_at {flt},
             last_update {flt},
             group_id INTEGER,
@@ -439,7 +449,15 @@ class DBAdapter:
             monthly_taps {big_int} DEFAULT 0,
             daily_gram_spent {flt} DEFAULT 0.0,
             weekly_gram_spent {flt} DEFAULT 0.0,
-            monthly_gram_spent {flt} DEFAULT 0.0
+            monthly_gram_spent {flt} DEFAULT 0.0,
+            offline_vault {flt} DEFAULT 0.0,
+            streak_days INTEGER DEFAULT 1,
+            last_streak_day TEXT DEFAULT '',
+            last_refill_at {flt} DEFAULT 0.0,
+            last_turbo_at {flt} DEFAULT 0.0,
+            turbo_until {flt} DEFAULT 0.0,
+            last_mine_at {flt} DEFAULT 0.0,
+            group_quest_claimed_week TEXT DEFAULT ''
         )
         """)
 
@@ -454,6 +472,14 @@ class DBAdapter:
             f"daily_gram_spent {flt} DEFAULT 0.0",
             f"weekly_gram_spent {flt} DEFAULT 0.0",
             f"monthly_gram_spent {flt} DEFAULT 0.0",
+            f"offline_vault {flt} DEFAULT 0.0",
+            "streak_days INTEGER DEFAULT 1",
+            "last_streak_day TEXT DEFAULT ''",
+            f"last_refill_at {flt} DEFAULT 0.0",
+            f"last_turbo_at {flt} DEFAULT 0.0",
+            f"turbo_until {flt} DEFAULT 0.0",
+            f"last_mine_at {flt} DEFAULT 0.0",
+            "group_quest_claimed_week TEXT DEFAULT ''",
         ]:
             self._add_column_if_missing("users", col)
 
@@ -513,7 +539,7 @@ def calc_cost(up: dict, current_level: int) -> float:
     return round(float(up["base_cost"]) * (float(up["mult"]) ** max(0, current_level)), 10)
 
 
-def _refresh_period_counters_if_needed(row: tuple, now_ts: float) -> tuple:
+def _refresh_period_and_streak(row: tuple, now_ts: float) -> tuple:
     d_key, w_key, m_key = get_period_keys(now_ts)
     cur_d = str(row[17] or "")
     cur_w = str(row[18] or "")
@@ -527,7 +553,7 @@ def _refresh_period_counters_if_needed(row: tuple, now_ts: float) -> tuple:
     w_spent = float(row[24] or 0.0) if cur_w == w_key else 0.0
     m_spent = float(row[25] or 0.0) if cur_m == m_key else 0.0
 
-    claimed_raw = json.loads(row[13] or "[]")
+    claimed_raw = json.loads(row[13] or "{}")
     if isinstance(claimed_raw, list):
         claimed_map = {
             "daily": [x for x in claimed_raw if str(x).startswith("daily_")],
@@ -548,18 +574,36 @@ def _refresh_period_counters_if_needed(row: tuple, now_ts: float) -> tuple:
     if cur_m != m_key:
         claimed_map["monthly"] = []
 
+    streak_days = int(row[27] or 1)
+    last_streak_day = str(row[28] or "")
+    yesterday_key = (datetime.fromtimestamp(now_ts, tz=timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    if not last_streak_day:
+        streak_days = 1
+        last_streak_day = d_key
+    elif last_streak_day == d_key:
+        pass
+    elif last_streak_day == yesterday_key:
+        streak_days += 1
+        last_streak_day = d_key
+    else:
+        streak_days = 1
+        last_streak_day = d_key
+
     if (
         cur_d != d_key
         or cur_w != w_key
         or cur_m != m_key
         or not isinstance(claimed_raw, dict)
+        or str(row[28] or "") != last_streak_day
+        or int(row[27] or 1) != streak_days
     ):
         db.execute(
             """UPDATE users
                SET daily_key = ?, weekly_key = ?, monthly_key = ?,
                    daily_taps = ?, weekly_taps = ?, monthly_taps = ?,
                    daily_gram_spent = ?, weekly_gram_spent = ?, monthly_gram_spent = ?,
-                   claimed_quests_json = ?
+                   claimed_quests_json = ?, streak_days = ?, last_streak_day = ?
                WHERE user_id = ?""",
             (
                 d_key,
@@ -572,6 +616,8 @@ def _refresh_period_counters_if_needed(row: tuple, now_ts: float) -> tuple:
                 w_spent,
                 m_spent,
                 json.dumps(claimed_map),
+                streak_days,
+                last_streak_day,
                 int(row[0]),
             ),
         )
@@ -646,7 +692,7 @@ def build_quests_state(row: tuple) -> list[dict]:
     return out
 
 
-def get_group_payload(group_id: int | None, current_user_id: int) -> dict | None:
+def get_group_payload(group_id: int | None, current_user_id: int, user_claimed_week: str = "") -> dict | None:
     if not group_id:
         return None
     g = db.fetchone("SELECT id, name, owner_id, created_at FROM groups WHERE id = ?", (int(group_id),))
@@ -655,7 +701,7 @@ def get_group_payload(group_id: int | None, current_user_id: int) -> dict | None
 
     gid = int(g[0])
     members_rows = db.fetchall(
-        """SELECT user_id, username, balance, total_taps, tap_power, auto_per_sec, upgrades_json, levels_json
+        """SELECT user_id, username, balance, total_taps, weekly_taps, upgrades_json, levels_json
            FROM users WHERE group_id = ? ORDER BY balance DESC""",
         (gid,),
     )
@@ -663,13 +709,15 @@ def get_group_payload(group_id: int | None, current_user_id: int) -> dict | None
     members = []
     total_bal = 0.0
     total_taps = 0
+    group_weekly_taps = 0
     for r in members_rows:
         uid = int(r[0])
         uname = (r[1] or "").strip()
         bal = float(r[2] or 0.0)
         taps = int(r[3] or 0)
-        upgrades = json.loads(r[6] or "{}")
-        levels = json.loads(r[7] or "{}")
+        w_taps = int(r[4] or 0)
+        upgrades = json.loads(r[5] or "{}")
+        levels = json.loads(r[6] or "{}")
 
         owned_servers = []
         for sid, meta in TRANSFERABLE_SERVERS.items():
@@ -679,19 +727,20 @@ def get_group_payload(group_id: int | None, current_user_id: int) -> dict | None
 
         total_bal += bal
         total_taps += taps
+        group_weekly_taps += w_taps
         members.append(
             {
                 "user_id": uid,
                 "name": f"@{uname}" if uname else f"Игрок #{uid}",
                 "balance": round(bal, 8),
                 "total_taps": taps,
-                "tap_power": round(float(r[4] or 0.0), 8),
-                "auto_per_sec": round(float(r[5] or 0.0), 8),
+                "weekly_taps": w_taps,
                 "servers": owned_servers,
                 "is_me": uid == int(current_user_id),
             }
         )
 
+    _, cur_w_key, _ = get_period_keys(time.time())
     tr_rows = db.fetchall(
         """SELECT id, sender_id, recipient_id, transfer_type, item_code, amount_value, created_at
            FROM group_transfers WHERE group_id = ? ORDER BY id DESC LIMIT 20""",
@@ -709,6 +758,8 @@ def get_group_payload(group_id: int | None, current_user_id: int) -> dict | None
         r_name = name_by_id.get(r_id, f"#{r_id}")
         if ttype == "gram":
             desc = f"{s_name} → {r_name}: {aval:.8f} GRAM"
+        elif ttype == "gram_fee":
+            desc = f"Комиссия группы (5%): {aval:.8f} GRAM сожжено"
         else:
             srv_title = TRANSFERABLE_SERVERS.get(icode, {}).get("title", icode)
             desc = f"{s_name} → {r_name}: сервер «{srv_title}»"
@@ -727,6 +778,13 @@ def get_group_payload(group_id: int | None, current_user_id: int) -> dict | None
         "members_count": len(members),
         "total_balance_gram": round(total_bal, 8),
         "total_taps": total_taps,
+        "group_quest": {
+            "progress": min(GROUP_QUEST_TAPS_TARGET, group_weekly_taps),
+            "target": GROUP_QUEST_TAPS_TARGET,
+            "reward": GROUP_QUEST_REWARD_GRAM,
+            "completed": group_weekly_taps >= GROUP_QUEST_TAPS_TARGET,
+            "claimed": user_claimed_week == cur_w_key,
+        },
         "members": members,
         "transfers": transfers,
     }
@@ -816,10 +874,11 @@ def get_global_stats(current_user_id: int) -> dict:
 
 
 def get_user_dict(user_id: int):
+    now = time.time()
     r = db.fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
     if not r:
         return None
-    r = _refresh_period_counters_if_needed(r, time.time())
+    r = _refresh_period_and_streak(r, now)
     if not r:
         return None
 
@@ -836,12 +895,17 @@ def get_user_dict(user_id: int):
         if cnt > 0:
             my_servers.append({"id": sid, "title": meta["title"], "count": cnt})
 
-    d_key, w_key, m_key = get_period_keys(time.time())
+    d_key, w_key, m_key = get_period_keys(now)
     quests_state = build_quests_state(r)
     history = get_user_history(user_id)
     global_stats = get_global_stats(user_id)
     group_id = int(r[16]) if r[16] is not None else None
-    group_data = get_group_payload(group_id, user_id)
+    claimed_week = str(r[33] or "")
+    group_data = get_group_payload(group_id, user_id, claimed_week)
+
+    last_refill = float(r[29] or 0.0)
+    last_turbo = float(r[30] or 0.0)
+    turbo_until = float(r[31] or 0.0)
 
     return {
         "user_id": r[0],
@@ -861,6 +925,14 @@ def get_user_dict(user_id: int):
         "gram_costs": gram_costs,
         "upgrades": upgrades,
         "my_servers": my_servers,
+        "offline_vault": round(float(r[26] or 0.0), 10),
+        "streak_days": int(r[27] or 1),
+        "boosts": {
+            "refill_cd_left": max(0, int(REFILL_COOLDOWN_SEC - (now - last_refill))),
+            "turbo_cd_left": max(0, int(TURBO_COOLDOWN_SEC - (now - last_turbo))),
+            "turbo_active_left": max(0, int(turbo_until - now)),
+            "turbo_mult": TURBO_MULT,
+        },
         "quests": quests_state,
         "period_keys": {"daily": d_key, "weekly": w_key, "monthly": m_key},
         "period_stats": {
@@ -872,7 +944,7 @@ def get_user_dict(user_id: int):
             "monthly_gram_spent": round(float(r[25] or 0.0), 8),
         },
         "group": group_data,
-        "created_at": float(r[14] or time.time()),
+        "created_at": float(r[14] or now),
         "total_paid_usdt": history["total_paid_usdt"],
         "deposits": history["deposits"],
         "withdrawals": history["withdrawals"],
@@ -894,8 +966,9 @@ def sync_user(user_id: int, username: str = ""):
                    claimed_quests_json, created_at, last_update,
                    group_id, daily_key, weekly_key, monthly_key,
                    daily_taps, weekly_taps, monthly_taps,
-                   daily_gram_spent, weekly_gram_spent, monthly_gram_spent
-               ) VALUES (?, ?, 0.0, ?, ?, ?, ?, 0, 0, NULL, 0, '{}', '{}', '{}', ?, ?, NULL, ?, ?, ?, 0, 0, 0, 0.0, 0.0, 0.0)""",
+                   daily_gram_spent, weekly_gram_spent, monthly_gram_spent,
+                   offline_vault, streak_days, last_streak_day
+               ) VALUES (?, ?, 0.0, ?, ?, ?, ?, 0, 0, NULL, 0, '{}', '{}', '{}', ?, ?, NULL, ?, ?, ?, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 1, ?)""",
             (
                 user_id,
                 username,
@@ -908,26 +981,29 @@ def sync_user(user_id: int, username: str = ""):
                 d_key,
                 w_key,
                 m_key,
+                d_key,
             ),
         )
         return get_user_dict(user_id)
 
-    row = _refresh_period_counters_if_needed(row, now)
-    balance = float(row[2])
+    row = _refresh_period_and_streak(row, now)
     energy = float(row[3])
     max_energy = int(row[4])
     auto_per_sec = float(row[6])
     last_update = float(row[15] or now)
     elapsed = max(0.0, now - last_update)
+    capped_elapsed = min(elapsed, OFFLINE_CAP_SECONDS)
 
     new_energy = min(float(max_energy), energy + elapsed * ENERGY_REGEN_PER_SEC)
-    new_balance = round(balance + elapsed * auto_per_sec, 10)
+    vault_gain = round(capped_elapsed * auto_per_sec, 10)
+    new_vault = round(float(row[26] or 0.0) + vault_gain, 10)
 
     db.execute(
         """UPDATE users
-           SET balance = ?, energy = ?, last_update = ?, username = COALESCE(NULLIF(?, ''), username)
+           SET energy = ?, offline_vault = ?, last_update = ?,
+               username = COALESCE(NULLIF(?, ''), username)
            WHERE user_id = ?""",
-        (new_balance, new_energy, now, username, user_id),
+        (new_energy, new_vault, now, username, user_id),
     )
     return get_user_dict(user_id)
 
@@ -1195,16 +1271,16 @@ HTML_PAGE = """<!DOCTYPE html>
     .panel.active { display: flex; animation: panelIn 0.2s ease; }
     @keyframes panelIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 
-    .hero-mine { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; }
-    .mine-wrap { position: relative; width: 224px; height: 224px; display: flex; align-items: center; justify-content: center; }
+    .hero-mine { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; }
+    .mine-wrap { position: relative; width: 216px; height: 216px; display: flex; align-items: center; justify-content: center; }
     .ripple {
-      position: absolute; width: 196px; height: 196px; border-radius: 50%;
+      position: absolute; width: 192px; height: 192px; border-radius: 50%;
       border: 2px solid rgba(56, 189, 248, 0.65); pointer-events: none;
       animation: rippleOut 0.55s ease-out forwards;
     }
     @keyframes rippleOut { 0% { opacity: 0.85; transform: scale(0.96); } 100% { opacity: 0; transform: scale(1.24); } }
     .mine-btn {
-      position: relative; z-index: 2; width: 198px; height: 198px; border-radius: 50%;
+      position: relative; z-index: 2; width: 192px; height: 192px; border-radius: 50%;
       border: 2px solid rgba(125, 211, 252, 0.6);
       background: radial-gradient(circle at 35% 25%, rgba(56, 189, 248, 0.3), transparent 58%), linear-gradient(160deg, #172544, #070b14 78%);
       color: var(--text); cursor: pointer;
@@ -1223,6 +1299,17 @@ HTML_PAGE = """<!DOCTYPE html>
     .energy-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 7px; font-weight: 600; }
     .bar { height: 9px; border-radius: 999px; background: rgba(2, 6, 23, 0.85); overflow: hidden; }
     .fill { height: 100%; width: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--cyan), var(--indigo)); transition: width 0.2s ease; }
+
+    .boost-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%; max-width: 390px; }
+    .boost-btn {
+      border: 1px solid var(--border-hi); border-radius: 13px; padding: 9px 10px;
+      background: rgba(18, 27, 46, 0.92); color: var(--text); font-size: 11px; font-weight: 700; cursor: pointer;
+    }
+    .vault-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      width: 100%; max-width: 390px;
+      background: rgba(18, 27, 46, 0.9); border: 1px solid var(--border); border-radius: 15px; padding: 10px 12px;
+    }
 
     .sec-head { font-size: 11px; font-weight: 800; letter-spacing: 0.05em; text-transform: uppercase; color: #cbd5e1; margin-top: 4px; }
     .item-card { background: rgba(18, 27, 46, 0.9); border: 1px solid var(--border); border-radius: 16px; padding: 12px 13px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
@@ -1278,7 +1365,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
         <div class="user-meta">
           <span class="user-name" id="userName">Майнер</span>
-          <span class="brand"><span class="dot"></span><span id="saveStatus">Сохранено • авто 0.00000001/с</span></span>
+          <span class="brand"><span class="dot"></span><span id="saveStatus">Стрик 1д • авто 0.00000001/с</span></span>
         </div>
       </div>
       <div class="auto-pill mono" id="autoBadge">+0.00000001/с</div>
@@ -1301,6 +1388,14 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <div class="panel active" id="panel-mine">
     <div class="hero-mine">
+      <div class="vault-row">
+        <div>
+          <div style="font-size:11px; font-weight:800;">🏦 Офлайн-сейф (до 8ч)</div>
+          <div class="mono" style="font-size:12px; color:var(--cyan); margin-top:2px;" id="vaultAmount">0.00000000 GRAM</div>
+        </div>
+        <button class="btn-claim" id="claimVaultBtn">Забрать</button>
+      </div>
+
       <div class="mine-wrap" id="mineWrap">
         <button class="mine-btn" id="mineBtn">
           <span style="font-size:28px;">⛏</span>
@@ -1308,6 +1403,12 @@ HTML_PAGE = """<!DOCTYPE html>
           <span class="mine-sub mono" id="mineSub">+0.00000005</span>
         </button>
       </div>
+
+      <div class="boost-row">
+        <button class="boost-btn mono" id="refillBtn">⚡ Полная энергия</button>
+        <button class="boost-btn mono" id="turboBtn">🔥 Турбо x3 (20с)</button>
+      </div>
+
       <div class="card energy-card">
         <div class="energy-head"><span>⚡ Энергия (+1/сек)</span><span class="mono" id="energyText">1000 / 1000</span></div>
         <div class="bar"><div class="fill" id="energyFill"></div></div>
@@ -1346,7 +1447,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="panel" id="panel-groups">
     <div class="card" id="noGroupCard">
       <div style="font-weight:800; font-size:14px;">Объединение в группу (сообщество)</div>
-      <div class="hint">Создайте новую группу или вступите по ID, чтобы обмениваться <b>GRAM</b> и <b>серверами</b> с участниками.</div>
+      <div class="hint">Создайте новую группу или вступите по ID, чтобы обмениваться <b>GRAM</b> (комиссия 5%) и <b>серверами</b> с участниками.</div>
       <input class="input" id="newGroupName" type="text" maxlength="40" placeholder="Название новой группы" />
       <button class="btn-main" id="createGroupBtn">Создать группу</button>
 
@@ -1365,16 +1466,26 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="stat-box"><div class="stat-k">Кликов группы</div><div class="stat-v mono" id="grpTotalTaps">0</div></div>
         <div class="stat-box"><div class="stat-k">Ваша роль</div><div class="stat-v" id="grpRole">Участник</div></div>
       </div>
+
+      <div class="item-card" style="margin-top:10px;">
+        <div>
+          <div class="item-title">Цель группы недели</div>
+          <div class="item-desc">10 000 недельных кликов всех участников группы</div>
+          <div class="item-stat mono" id="grpQuestProg">0 / 10000 • +0.0005 GRAM</div>
+        </div>
+        <button class="btn-disabled mono" id="claimGrpQuestBtn">0/10000</button>
+      </div>
+
       <button class="btn-sec" id="leaveGroupBtn">Покинуть группу</button>
     </div>
 
     <div class="card" id="groupTradeCard" style="display:none;">
       <div style="font-weight:800; font-size:14px;">Обмен GRAM и серверами внутри группы</div>
-      <div class="hint">Выберите участника группы для отправки GRAM или передачи сервера (характеристики сервера перейдут получателю).</div>
+      <div class="hint">При переводе GRAM удерживается комиссия <b>5%</b>. Сервер передаётся целиком со своими бонусами.</div>
 
       <select class="select" id="tradeRecipientSelect"></select>
 
-      <div class="sec-head" style="margin-top:10px;">Передать GRAM</div>
+      <div class="sec-head" style="margin-top:10px;">Передать GRAM (+5% комиссия)</div>
       <input class="input mono" id="sendGramAmount" type="number" step="0.00000001" min="0.00000001" placeholder="Сколько GRAM отправить" />
       <button class="btn-gram" style="width:100%; margin-top:7px; padding:10px; font-size:12px;" id="sendGramBtn">Отправить GRAM участнику</button>
 
@@ -1424,9 +1535,9 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="hint" id="profileIdLine">ID: — • Взнос 1 USDT: не оплачен</div>
       <div class="stat-grid">
         <div class="stat-box"><div class="stat-k">Всего кликов</div><div class="stat-v mono" id="stTaps">0</div></div>
+        <div class="stat-box"><div class="stat-k">Стрик дней</div><div class="stat-v mono" id="stStreak">1 дн.</div></div>
         <div class="stat-box"><div class="stat-k">Внесено USDT</div><div class="stat-v mono" id="stPaidUsdt">0.00 USDT</div></div>
         <div class="stat-box"><div class="stat-k">Автомайнинг</div><div class="stat-v mono" id="stAuto">0.00000001/с</div></div>
-        <div class="stat-box"><div class="stat-k">Приглашено</div><div class="stat-v mono" id="stRefs">0</div></div>
       </div>
     </div>
 
@@ -1506,15 +1617,14 @@ HTML_PAGE = """<!DOCTYPE html>
       gram_costs: {},
       upgrades: {},
       my_servers: [],
+      offline_vault: 0.0,
+      streak_days: 1,
+      boosts: { refill_cd_left: 0, turbo_cd_left: 0, turbo_active_left: 0, turbo_mult: 3.0 },
       quests: [],
       period_keys: { daily: "", weekly: "", monthly: "" },
       period_stats: {
-        daily_taps: 0,
-        weekly_taps: 0,
-        monthly_taps: 0,
-        daily_gram_spent: 0,
-        weekly_gram_spent: 0,
-        monthly_gram_spent: 0
+        daily_taps: 0, weekly_taps: 0, monthly_taps: 0,
+        daily_gram_spent: 0, weekly_gram_spent: 0, monthly_gram_spent: 0
       },
       group: null,
       total_paid_usdt: 0,
@@ -1522,11 +1632,7 @@ HTML_PAGE = """<!DOCTYPE html>
       withdrawals: [],
       storage_backend: "",
       global_stats: {
-        total_users: 0,
-        total_balance_gram: 0,
-        total_taps_all: 0,
-        total_auto_per_sec: 0,
-        leaderboard: []
+        total_users: 0, total_balance_gram: 0, total_taps_all: 0, total_auto_per_sec: 0, leaderboard: []
       }
     };
 
@@ -1540,9 +1646,7 @@ HTML_PAGE = """<!DOCTYPE html>
         document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
         btn.classList.add("active");
         document.getElementById(`panel-${btn.dataset.tab}`).classList.add("active");
-        if (btn.dataset.tab === "profile" || btn.dataset.tab === "groups" || btn.dataset.tab === "quests") {
-          loadState();
-        }
+        if (["profile", "groups", "quests"].includes(btn.dataset.tab)) loadState();
       });
     });
 
@@ -1568,6 +1672,12 @@ HTML_PAGE = """<!DOCTYPE html>
       el.style.top = `${y}px`;
       document.getElementById("mineWrap").appendChild(el);
       setTimeout(() => el.remove(), 720);
+    }
+
+    function currentTapPower() {
+      const turboAct = Number((state.boosts && state.boosts.turbo_active_left) || 0) > 0;
+      const mult = turboAct ? Number((state.boosts && state.boosts.turbo_mult) || 3.0) : 1.0;
+      return Number(state.tap_power || 0) * mult;
     }
 
     function renderGramList(containerId, items) {
@@ -1639,7 +1749,7 @@ HTML_PAGE = """<!DOCTYPE html>
     function renderQuests() {
       const pk = state.period_keys || {};
       document.getElementById("questPeriodsInfo").textContent =
-        `День: ${pk.daily || "—"} (сброс раз в сутки) • Неделя: ${pk.weekly || "—"} • Месяц: ${pk.monthly || "—"}`;
+        `День: ${pk.daily || "—"} (раз в сутки) • Неделя: ${pk.weekly || "—"} • Месяц: ${pk.monthly || "—"}`;
       const all = state.quests || [];
       renderQuestGroup("dailyQuestsList", all.filter(q => q.period === "daily"));
       renderQuestGroup("weeklyQuestsList", all.filter(q => q.period === "weekly"));
@@ -1672,6 +1782,20 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("grpTotalBal").textContent = Number(grp.total_balance_gram || 0).toFixed(8);
       document.getElementById("grpTotalTaps").textContent = String(grp.total_taps || 0);
       document.getElementById("grpRole").textContent = Number(grp.owner_id) === Number(state.user_id) ? "Создатель" : "Участник";
+
+      const gq = grp.group_quest || { progress: 0, target: 10000, reward: 0.0005, completed: false, claimed: false };
+      document.getElementById("grpQuestProg").textContent = `${gq.progress} / ${gq.target} • +${Number(gq.reward).toFixed(4)} GRAM`;
+      const gqBtn = document.getElementById("claimGrpQuestBtn");
+      if (gq.claimed) {
+        gqBtn.className = "btn-disabled mono";
+        gqBtn.textContent = "Получено";
+      } else if (gq.completed) {
+        gqBtn.className = "btn-claim mono";
+        gqBtn.textContent = "Забрать";
+      } else {
+        gqBtn.className = "btn-disabled mono";
+        gqBtn.textContent = `${gq.progress}/${gq.target}`;
+      }
 
       const selRec = document.getElementById("tradeRecipientSelect");
       const prevRec = selRec.value;
@@ -1756,9 +1880,9 @@ HTML_PAGE = """<!DOCTYPE html>
         `ID: <span class="mono">${uid}</span> (${uname}) • Вывод: <span class="${unlocked ? "ok" : "warn"}">${unlocked ? "разблокирован" : "нужен 1 USDT"}</span>${storeLabel}`;
 
       document.getElementById("stTaps").textContent = String(state.total_taps || 0);
+      document.getElementById("stStreak").textContent = `${Number(state.streak_days || 1)} дн.`;
       document.getElementById("stPaidUsdt").textContent = `${Number(state.total_paid_usdt || 0).toFixed(2)} USDT`;
       document.getElementById("stAuto").textContent = `${Number(state.auto_per_sec || 0).toFixed(8)}/с`;
-      document.getElementById("stRefs").textContent = String(state.referrals_count || 0);
 
       const depEl = document.getElementById("depositsHistory");
       const deps = state.deposits || [];
@@ -1830,14 +1954,29 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     function render() {
-      const tapStr = Number(state.tap_power).toFixed(8);
+      const effTap = currentTapPower();
+      const tapStr = Number(effTap).toFixed(8);
       const autoStr = Number(state.auto_per_sec).toFixed(8);
+      const streak = Number(state.streak_days || 1);
+      const turboAct = Number((state.boosts && state.boosts.turbo_active_left) || 0) > 0;
+
       document.getElementById("gramBalance").textContent = Number(state.balance).toFixed(8);
-      document.getElementById("tapRate").textContent = `+${tapStr}`;
+      document.getElementById("tapRate").textContent = turboAct ? `+${tapStr} (x3)` : `+${tapStr}`;
       document.getElementById("autoBadge").textContent = `+${autoStr}/с`;
-      document.getElementById("mineSub").textContent = `+${tapStr}`;
+      document.getElementById("mineSub").textContent = turboAct ? `🔥 +${tapStr}` : `+${tapStr}`;
+      document.getElementById("vaultAmount").textContent = `${Number(state.offline_vault || 0).toFixed(8)} GRAM`;
       document.getElementById("energyText").textContent = `${Math.floor(state.energy)} / ${state.max_energy}`;
       document.getElementById("energyFill").style.width = `${Math.max(0, Math.min(100, (state.energy / Math.max(1, state.max_energy)) * 100))}%`;
+      document.getElementById("saveStatus").textContent = `Стрик ${streak}д • ${state.storage_backend || "DB"}`;
+
+      const refCd = Number((state.boosts && state.boosts.refill_cd_left) || 0);
+      const turbCd = Number((state.boosts && state.boosts.turbo_cd_left) || 0);
+      const turbActLeft = Number((state.boosts && state.boosts.turbo_active_left) || 0);
+      document.getElementById("refillBtn").textContent = refCd > 0 ? `⚡ ${refCd}с` : "⚡ Полная энергия";
+      document.getElementById("turboBtn").textContent = turbActLeft > 0
+        ? `🔥 Активно ${turbActLeft}с`
+        : (turbCd > 0 ? `🔥 КД ${turbCd}с` : "🔥 Турбо x3 (20с)");
+
       renderFarm();
       renderQuests();
       renderGroups();
@@ -1870,11 +2009,8 @@ HTML_PAGE = """<!DOCTYPE html>
             state = srv;
             render();
           }
-          document.getElementById("saveStatus").textContent = `Сохранено (${srv.storage_backend || "DB"})`;
         }
-      } catch (e) {
-        document.getElementById("saveStatus").textContent = "Оффлайн-режим (синхронизируем...)";
-      }
+      } catch (e) {}
     }
 
     const mineBtn = document.getElementById("mineBtn");
@@ -1884,8 +2020,9 @@ HTML_PAGE = """<!DOCTYPE html>
         return;
       }
       if (tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
+      const gain = currentTapPower();
       state.energy = Math.max(0, state.energy - 1);
-      state.balance = Number(state.balance) + Number(state.tap_power);
+      state.balance = Number(state.balance) + gain;
       state.total_taps = Number(state.total_taps || 0) + 1;
       if (state.period_stats) {
         state.period_stats.daily_taps = Number(state.period_stats.daily_taps || 0) + 1;
@@ -1901,20 +2038,28 @@ HTML_PAGE = """<!DOCTYPE html>
       const rect = document.getElementById("mineWrap").getBoundingClientRect();
       const x = (e.clientX || rect.left + rect.width / 2) - rect.left + (Math.random() * 44 - 22);
       const y = (e.clientY || rect.top + rect.height / 2) - rect.top - 16;
-      spawnGain(x, y, `+${Number(state.tap_power).toFixed(8)}`);
+      spawnGain(x, y, `+${gain.toFixed(8)}`);
       render();
     });
 
     setInterval(() => {
-      state.balance = Number(state.balance) + Number(state.auto_per_sec || 0);
       state.energy = Math.min(state.max_energy, state.energy + 1);
+      const capSec = 8 * 3600;
+      const curVault = Number(state.offline_vault || 0);
+      const maxVault = Number(state.auto_per_sec || 0) * capSec;
+      state.offline_vault = Math.min(maxVault, curVault + Number(state.auto_per_sec || 0));
+      if (state.boosts) {
+        if (state.boosts.refill_cd_left > 0) state.boosts.refill_cd_left -= 1;
+        if (state.boosts.turbo_cd_left > 0) state.boosts.turbo_cd_left -= 1;
+        if (state.boosts.turbo_active_left > 0) state.boosts.turbo_active_left -= 1;
+      }
       render();
     }, 1000);
 
     setInterval(async () => {
       if (!initData) return;
       if (pendingTaps > 0) {
-        const sendCount = Math.min(pendingTaps, 50);
+        const sendCount = Math.min(pendingTaps, 30);
         pendingTaps -= sendCount;
         try {
           const res = await fetch(`${API_URL}/api/mine`, {
@@ -1925,13 +2070,51 @@ HTML_PAGE = """<!DOCTYPE html>
           if (res.ok) {
             state = await res.json();
             render();
-            document.getElementById("saveStatus").textContent = "Прогресс сохранён";
           }
         } catch (e) {}
       } else {
         await loadState();
       }
     }, 2000);
+
+    document.getElementById("claimVaultBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_URL}/api/claim-vault`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Сейф пуст");
+      state = data.user;
+      render();
+      tg.showAlert(`Собрано из сейфа: +${Number(data.claimed_gram).toFixed(8)} GRAM`);
+    });
+
+    document.getElementById("refillBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_URL}/api/boost/refill`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Буст на перезарядке");
+      state = data.user;
+      render();
+      tg.showAlert("Энергия полностью восстановлена!");
+    });
+
+    document.getElementById("turboBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_URL}/api/boost/turbo`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Турбо на перезарядке");
+      state = data.user;
+      render();
+      tg.showAlert("Турбо x3 активировано на 20 секунд!");
+    });
 
     async function buyGramUpgrade(upgradeId) {
       const res = await fetch(`${API_URL}/api/buy-gram-upgrade`, {
@@ -1959,6 +2142,19 @@ HTML_PAGE = """<!DOCTYPE html>
       render();
       tg.showAlert(`Награда +${Number(data.reward).toFixed(6)} GRAM начислена!`);
     }
+
+    document.getElementById("claimGrpQuestBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_URL}/api/groups/claim-quest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Цель группы ещё не достигнута");
+      state = data.user;
+      render();
+      tg.showAlert(`Награда группы +${Number(data.reward).toFixed(6)} GRAM получена!`);
+    });
 
     document.getElementById("createGroupBtn").addEventListener("click", async () => {
       const name = document.getElementById("newGroupName").value.trim();
@@ -2020,7 +2216,7 @@ HTML_PAGE = """<!DOCTYPE html>
       state = data.user;
       document.getElementById("sendGramAmount").value = "";
       render();
-      tg.showAlert(`Переведено ${amt} GRAM!`);
+      tg.showAlert(`Переведено ${amt} GRAM (комиссия 5% удержана)!`);
     });
 
     document.getElementById("sendServerBtn").addEventListener("click", async () => {
@@ -2173,17 +2369,32 @@ def api_state(payload: AuthPayload):
 
 @app.post("/api/mine")
 def api_mine(payload: TapPayload):
-    if payload.taps < 1 or payload.taps > 50:
+    if payload.taps < 1 or payload.taps > 30:
         raise HTTPException(status_code=400, detail="Invalid taps count")
     data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
     uid, uname = extract_user_id(data)
     user = sync_user(uid, uname)
 
+    now = time.time()
+    row = db.fetchone("SELECT last_mine_at, turbo_until FROM users WHERE user_id = ?", (uid,))
+    last_mine = float((row[0] if row else 0.0) or 0.0)
+    turbo_until = float((row[1] if row else 0.0) or 0.0)
+
+    # Античит: проверяем интервал между пачками тапов и максимальный темп (~18 тапов/сек)
+    if last_mine > 0:
+        dt = now - last_mine
+        if dt < 0.35:
+            raise HTTPException(status_code=429, detail="Слишком частые запросы тапов")
+        max_allowed_in_dt = max(12, int(dt * 18) + 3)
+        if payload.taps > max_allowed_in_dt:
+            raise HTTPException(status_code=429, detail="Превышен допустимый темп кликов")
+
     available_taps = min(payload.taps, int(user["energy"]))
     if available_taps <= 0:
-        return user
+        return get_user_dict(uid)
 
-    earned = available_taps * float(user["tap_power"])
+    mult = TURBO_MULT if now < turbo_until else 1.0
+    earned = available_taps * float(user["tap_power"]) * mult
     new_energy = max(0.0, float(user["energy"]) - available_taps)
     new_balance = round(float(user["balance"]) + earned, 10)
     new_total_taps = int(user["total_taps"]) + available_taps
@@ -2196,11 +2407,64 @@ def api_mine(payload: TapPayload):
     db.execute(
         """UPDATE users
            SET balance = ?, energy = ?, total_taps = ?,
-               daily_taps = ?, weekly_taps = ?, monthly_taps = ?, last_update = ?
+               daily_taps = ?, weekly_taps = ?, monthly_taps = ?,
+               last_mine_at = ?, last_update = ?
            WHERE user_id = ?""",
-        (new_balance, new_energy, new_total_taps, new_d_taps, new_w_taps, new_m_taps, time.time(), uid),
+        (new_balance, new_energy, new_total_taps, new_d_taps, new_w_taps, new_m_taps, now, now, uid),
     )
     return get_user_dict(uid)
+
+
+@app.post("/api/claim-vault")
+def api_claim_vault(payload: AuthPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    sync_user(uid, uname)
+    row = db.fetchone("SELECT balance, offline_vault FROM users WHERE user_id = ?", (uid,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    vault_val = round(float(row[1] or 0.0), 10)
+    if vault_val <= 0:
+        raise HTTPException(status_code=400, detail="Офлайн-сейф пока пуст")
+    new_bal = round(float(row[0] or 0.0) + vault_val, 10)
+    db.execute("UPDATE users SET balance = ?, offline_vault = 0.0 WHERE user_id = ?", (new_bal, uid))
+    return {"ok": True, "claimed_gram": vault_val, "user": get_user_dict(uid)}
+
+
+@app.post("/api/boost/refill")
+def api_boost_refill(payload: AuthPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    sync_user(uid, uname)
+    now = time.time()
+    row = db.fetchone("SELECT max_energy, last_refill_at FROM users WHERE user_id = ?", (uid,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    max_e = int(row[0] or MAX_ENERGY_BASE)
+    last_ref = float(row[1] or 0.0)
+    if now - last_ref < REFILL_COOLDOWN_SEC:
+        left = int(REFILL_COOLDOWN_SEC - (now - last_ref))
+        raise HTTPException(status_code=400, detail=f"Подождите ещё {left} сек.")
+    db.execute("UPDATE users SET energy = ?, last_refill_at = ? WHERE user_id = ?", (float(max_e), now, uid))
+    return {"ok": True, "user": get_user_dict(uid)}
+
+
+@app.post("/api/boost/turbo")
+def api_boost_turbo(payload: AuthPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    sync_user(uid, uname)
+    now = time.time()
+    row = db.fetchone("SELECT last_turbo_at FROM users WHERE user_id = ?", (uid,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    last_turb = float(row[0] or 0.0)
+    if now - last_turb < TURBO_COOLDOWN_SEC:
+        left = int(TURBO_COOLDOWN_SEC - (now - last_turb))
+        raise HTTPException(status_code=400, detail=f"Турбо будет доступно через {left} сек.")
+    turbo_until = now + TURBO_DURATION_SEC
+    db.execute("UPDATE users SET last_turbo_at = ?, turbo_until = ? WHERE user_id = ?", (now, turbo_until, uid))
+    return {"ok": True, "user": get_user_dict(uid)}
 
 
 @app.post("/api/buy-gram-upgrade")
@@ -2266,7 +2530,7 @@ def api_claim_quest(payload: ClaimQuestPayload):
     row = db.fetchone("SELECT * FROM users WHERE user_id = ?", (uid,))
     if not row:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
-    row = _refresh_period_counters_if_needed(row, time.time())
+    row = _refresh_period_and_streak(row, time.time())
 
     claimed_raw = json.loads(row[13] or "{}")
     if isinstance(claimed_raw, list):
@@ -2346,6 +2610,34 @@ def api_groups_leave(payload: AuthPayload):
     return {"ok": True, "user": get_user_dict(uid)}
 
 
+@app.post("/api/groups/claim-quest")
+def api_groups_claim_quest(payload: AuthPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    user = sync_user(uid, uname)
+    grp = user.get("group")
+    if not grp:
+        raise HTTPException(status_code=400, detail="Вы не состоите в группе")
+
+    _, cur_w_key, _ = get_period_keys(time.time())
+    row = db.fetchone("SELECT balance, group_quest_claimed_week FROM users WHERE user_id = ?", (uid,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    if str(row[1] or "") == cur_w_key:
+        raise HTTPException(status_code=400, detail="Награда группы на этой неделе уже получена")
+
+    gq = grp.get("group_quest") or {}
+    if not gq.get("completed"):
+        raise HTTPException(status_code=400, detail="Группа ещё не набрала 10 000 недельных кликов")
+
+    new_bal = round(float(row[0] or 0.0) + GROUP_QUEST_REWARD_GRAM, 10)
+    db.execute(
+        "UPDATE users SET balance = ?, group_quest_claimed_week = ? WHERE user_id = ?",
+        (new_bal, cur_w_key, uid),
+    )
+    return {"ok": True, "reward": GROUP_QUEST_REWARD_GRAM, "user": get_user_dict(uid)}
+
+
 @app.post("/api/groups/send-gram")
 def api_groups_send_gram(payload: SendGramPayload):
     amt = float(payload.amount_gram)
@@ -2368,10 +2660,13 @@ def api_groups_send_gram(payload: SendGramPayload):
     if not rec_row or rec_row[0] is None or int(rec_row[0]) != gid:
         raise HTTPException(status_code=400, detail="Получатель не состоит в вашей группе")
 
-    if float(sender["balance"]) < amt:
-        raise HTTPException(status_code=400, detail="Недостаточно GRAM на балансе")
+    fee = round(amt * GROUP_TRANSFER_FEE_RATE, 10)
+    total_debit = round(amt + fee, 10)
+    if float(sender["balance"]) < total_debit:
+        raise HTTPException(status_code=400, detail=f"Нужно {total_debit:.8f} GRAM (с учётом комиссии 5%)")
 
-    new_s_bal = round(float(sender["balance"]) - amt, 10)
+    now = time.time()
+    new_s_bal = round(float(sender["balance"]) - total_debit, 10)
     new_r_bal = round(float(rec_row[1] or 0.0) + amt, 10)
 
     db.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_s_bal, uid))
@@ -2379,9 +2674,15 @@ def api_groups_send_gram(payload: SendGramPayload):
     db.execute(
         """INSERT INTO group_transfers (group_id, sender_id, recipient_id, transfer_type, item_code, amount_value, created_at)
            VALUES (?, ?, ?, 'gram', 'GRAM', ?, ?)""",
-        (gid, uid, rec_id, amt, time.time()),
+        (gid, uid, rec_id, amt, now),
     )
-    return {"ok": True, "user": get_user_dict(uid)}
+    if fee > 0:
+        db.execute(
+            """INSERT INTO group_transfers (group_id, sender_id, recipient_id, transfer_type, item_code, amount_value, created_at)
+               VALUES (?, ?, ?, 'gram_fee', 'FEE_5PCT', ?, ?)""",
+            (gid, uid, rec_id, fee, now),
+        )
+    return {"ok": True, "fee": fee, "user": get_user_dict(uid)}
 
 
 @app.post("/api/groups/send-server")
@@ -2649,6 +2950,10 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 
+def _is_admin(user_id: int) -> bool:
+    return bool(ADMIN_ID) and int(user_id) == int(ADMIN_ID)
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     uid = message.from_user.id
@@ -2684,6 +2989,124 @@ async def cmd_start(message: Message):
         reply_markup=kb,
         parse_mode="HTML",
     )
+
+
+@dp.message(Command("admin"))
+async def cmd_admin(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+    await message.answer(
+        "🛠 <b>Админ-команды Gram Miner:</b>\n"
+        "• /stats — общая статистика и БД\n"
+        "• /user &lt;id&gt; — данные игрока\n"
+        "• /addbal &lt;id&gt; &lt;gram&gt; — выдать или списать GRAM\n"
+        "• /setbal &lt;id&gt; &lt;gram&gt; — задать баланс GRAM\n"
+        "• /withdraws — последние 10 заявок на вывод",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+    agg = db.fetchone(
+        "SELECT COUNT(*), COALESCE(SUM(balance), 0.0), COALESCE(SUM(total_taps), 0) FROM users"
+    ) or (0, 0.0, 0)
+    grp_cnt = (db.fetchone("SELECT COUNT(*) FROM groups") or (0,))[0]
+    await message.answer(
+        f"📊 <b>Статистика проекта</b>\n"
+        f"• Хранилище: <b>{'PostgreSQL' if USE_PG else 'SQLite'}</b>\n"
+        f"• Игроков: <b>{int(agg[0])}</b>\n"
+        f"• Групп: <b>{int(grp_cnt)}</b>\n"
+        f"• Сумма балансов: <b>{float(agg[1]):.8f} GRAM</b>\n"
+        f"• Всего кликов: <b>{int(agg[2])}</b>",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("user"))
+async def cmd_user_info(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.answer("Формат: /user &lt;user_id&gt;", parse_mode="HTML")
+        return
+    target_id = int(parts[1].strip())
+    r = db.fetchone(
+        "SELECT user_id, username, balance, total_taps, referrals_count, withdraw_unlocked, group_id FROM users WHERE user_id = ?",
+        (target_id,),
+    )
+    if not r:
+        await message.answer("Игрок не найден.")
+        return
+    await message.answer(
+        f"👤 <b>Игрок #{r[0]}</b> (@{r[1] or '—'})\n"
+        f"• Баланс: <b>{float(r[2] or 0.0):.8f} GRAM</b>\n"
+        f"• Кликов: <b>{int(r[3] or 0)}</b> • Друзей: <b>{int(r[4] or 0)}</b>\n"
+        f"• Взнос 1 USDT: <b>{'да' if int(r[5] or 0) else 'нет'}</b> • Группа: <b>{r[6] or '—'}</b>",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("addbal"))
+async def cmd_addbal(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 3 or not parts[1].isdigit():
+        await message.answer("Формат: /addbal &lt;user_id&gt; &lt;gram&gt;", parse_mode="HTML")
+        return
+    target_id = int(parts[1])
+    try:
+        delta = float(parts[2].replace(",", "."))
+    except ValueError:
+        await message.answer("Некорректная сумма.")
+        return
+    r = db.fetchone("SELECT balance FROM users WHERE user_id = ?", (target_id,))
+    if not r:
+        await message.answer("Игрок не найден.")
+        return
+    new_bal = max(0.0, round(float(r[0] or 0.0) + delta, 10))
+    db.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_bal, target_id))
+    await message.answer(f"✅ Новый баланс #{target_id}: <b>{new_bal:.8f} GRAM</b>", parse_mode="HTML")
+
+
+@dp.message(Command("setbal"))
+async def cmd_setbal(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 3 or not parts[1].isdigit():
+        await message.answer("Формат: /setbal &lt;user_id&gt; &lt;gram&gt;", parse_mode="HTML")
+        return
+    target_id = int(parts[1])
+    try:
+        val = max(0.0, round(float(parts[2].replace(",", ".")), 10))
+    except ValueError:
+        await message.answer("Некорректная сумма.")
+        return
+    r = db.fetchone("SELECT balance FROM users WHERE user_id = ?", (target_id,))
+    if not r:
+        await message.answer("Игрок не найден.")
+        return
+    db.execute("UPDATE users SET balance = ? WHERE user_id = ?", (val, target_id))
+    await message.answer(f"✅ Установлен баланс #{target_id}: <b>{val:.8f} GRAM</b>", parse_mode="HTML")
+
+
+@dp.message(Command("withdraws"))
+async def cmd_withdraws(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+    rows = db.fetchall(
+        "SELECT id, user_id, amount_gram, destination, status FROM withdrawals ORDER BY id DESC LIMIT 10"
+    )
+    if not rows:
+        await message.answer("Заявок на вывод пока нет.")
+        return
+    lines = [f"#{r[0]} • ID <code>{r[1]}</code> • <b>{float(r[2]):.4f} GRAM</b> • {r[4]} • <code>{r[3]}</code>" for r in rows]
+    await message.answer("📋 <b>Последние заявки:</b>\n" + "\n".join(lines), parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("wd_ok:") | F.data.startswith("wd_no:"))
