@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import sqlite3
 import time
 from urllib.parse import parse_qsl
@@ -57,6 +58,10 @@ MAX_TAPS_PER_REQUEST = 15
 MAX_TAPS_PER_SEC = 14.0
 MIN_MINE_INTERVAL_SEC = 0.45
 MAX_BURST_WINDOW_SEC = 2.0
+
+SURGE_SPAWN_INTERVAL_SEC = 75
+SURGE_DURATION_SEC = 16
+SURGE_REWARD_GRAM = 0.000025
 
 GROUP_TRANSFER_FEE_RATE = 0.05
 GROUP_QUEST_TAPS_TARGET = 10000
@@ -149,6 +154,33 @@ USDT_SERVERS = {
         "add_power": 0.00000400,
         "add_auto": 0.00000120,
         "add_energy": 2000,
+    },
+}
+
+CASES = {
+    "scout_crate": {
+        "id": "scout_crate",
+        "title": "Контейнер разведчика",
+        "desc": "Быстрый дроп: GRAM, энергия или разгон клика",
+        "cost_gram": 0.00015,
+        "pool": [
+            {"type": "gram", "value": 0.00006, "label": "+0.00006000 GRAM", "weight": 35},
+            {"type": "gram", "value": 0.00025, "label": "Крит-дроп +0.00025000 GRAM!", "weight": 15},
+            {"type": "energy_full", "value": 1.0, "label": "Полный заряд энергии ⚡", "weight": 25},
+            {"type": "power_boost", "value": 0.00000002, "label": "Прошивка +0.00000002 к клику", "weight": 25},
+        ],
+    },
+    "reactor_crate": {
+        "id": "reactor_crate",
+        "title": "Ядро реактора",
+        "desc": "Повышенный шанс на крупные GRAM и фоновый автомайнинг",
+        "cost_gram": 0.0006,
+        "pool": [
+            {"type": "gram", "value": 0.0003, "label": "+0.00030000 GRAM", "weight": 30},
+            {"type": "gram", "value": 0.0012, "label": "Джекпот +0.00120000 GRAM!", "weight": 12},
+            {"type": "auto_boost", "value": 0.00000001, "label": "Модуль автомайнинга +0.00000001/с", "weight": 28},
+            {"type": "power_boost", "value": 0.00000006, "label": "Ядро +0.00000006 к клику", "weight": 30},
+        ],
     },
 }
 
@@ -278,6 +310,22 @@ def get_period_keys(now_ts: float | None = None) -> tuple[str, str, str]:
     weekly_key = f"{iso_y}-W{iso_w:02d}"
     monthly_key = dt.strftime("%Y-%m")
     return daily_key, weekly_key, monthly_key
+
+
+def get_surge_state(now_ts: float) -> dict:
+    cycle_idx = int(now_ts // SURGE_SPAWN_INTERVAL_SEC)
+    cycle_start = cycle_idx * SURGE_SPAWN_INTERVAL_SEC
+    elapsed = now_ts - cycle_start
+    active = elapsed <= SURGE_DURATION_SEC
+    left = max(0, int(SURGE_DURATION_SEC - elapsed)) if active else 0
+    next_in = 0 if active else max(0, int(SURGE_SPAWN_INTERVAL_SEC - elapsed))
+    return {
+        "cycle_id": f"surge_{cycle_idx}",
+        "active": active,
+        "seconds_left": left,
+        "next_in_sec": next_in,
+        "reward_gram": SURGE_REWARD_GRAM,
+    }
 
 
 class DBAdapter:
@@ -463,7 +511,9 @@ class DBAdapter:
             turbo_until {flt} DEFAULT 0.0,
             last_mine_at {flt} DEFAULT 0.0,
             group_quest_claimed_week TEXT DEFAULT '',
-            suspicious_hits {big_int} DEFAULT 0
+            suspicious_hits {big_int} DEFAULT 0,
+            last_surge_claimed TEXT DEFAULT '',
+            streak_reward_day TEXT DEFAULT ''
         )
         """)
 
@@ -487,6 +537,8 @@ class DBAdapter:
             f"last_mine_at {flt} DEFAULT 0.0",
             "group_quest_claimed_week TEXT DEFAULT ''",
             f"suspicious_hits {big_int} DEFAULT 0",
+            "last_surge_claimed TEXT DEFAULT ''",
+            "streak_reward_day TEXT DEFAULT ''",
         ]:
             self._add_column_if_missing("users", col)
 
@@ -544,6 +596,10 @@ db.init_schema()
 
 def calc_cost(up: dict, current_level: int) -> float:
     return round(float(up["base_cost"]) * (float(up["mult"]) ** max(0, current_level)), 10)
+
+
+def calc_streak_bonus(streak_days: int) -> float:
+    return round(min(0.0005, 0.000015 * max(1, int(streak_days))), 10)
 
 
 def _refresh_period_and_streak(row: tuple, now_ts: float) -> tuple:
@@ -709,7 +765,7 @@ def get_group_payload(group_id: int | None, current_user_id: int, user_claimed_w
     gid = int(g[0])
     members_rows = db.fetchall(
         """SELECT user_id, username, balance, total_taps, weekly_taps, upgrades_json, levels_json
-           FROM users WHERE group_id = ? ORDER BY balance DESC""",
+           FROM users WHERE group_id = ? ORDER BY weekly_taps DESC, balance DESC""",
         (gid,),
     )
 
@@ -913,6 +969,22 @@ def get_user_dict(user_id: int):
     last_refill = float(r[29] or 0.0)
     last_turbo = float(r[30] or 0.0)
     turbo_until = float(r[31] or 0.0)
+    streak_days = int(r[27] or 1)
+    streak_reward_day = str(r[36] if len(r) > 36 and r[36] else "")
+    last_surge_claimed = str(r[35] if len(r) > 35 and r[35] else "")
+
+    surge = get_surge_state(now)
+    surge["claimed"] = last_surge_claimed == surge["cycle_id"]
+
+    cases_payload = [
+        {
+            "id": c["id"],
+            "title": c["title"],
+            "desc": c["desc"],
+            "cost_gram": float(c["cost_gram"]),
+        }
+        for c in CASES.values()
+    ]
 
     return {
         "user_id": r[0],
@@ -932,8 +1004,12 @@ def get_user_dict(user_id: int):
         "gram_costs": gram_costs,
         "upgrades": upgrades,
         "my_servers": my_servers,
+        "cases": cases_payload,
+        "surge": surge,
+        "streak_bonus_gram": calc_streak_bonus(streak_days),
+        "streak_reward_claimed": streak_reward_day == d_key,
         "offline_vault": round(float(r[26] or 0.0), 10),
-        "streak_days": int(r[27] or 1),
+        "streak_days": streak_days,
         "boosts": {
             "refill_cd_left": max(0, int(REFILL_COOLDOWN_SEC - (now - last_refill))),
             "turbo_cd_left": max(0, int(TURBO_COOLDOWN_SEC - (now - last_turbo))),
@@ -1140,6 +1216,11 @@ class GramUpgradePayload(BaseModel):
     upgrade_id: str
 
 
+class OpenCasePayload(BaseModel):
+    init_data: str
+    case_id: str
+
+
 class ClaimQuestPayload(BaseModel):
     init_data: str
     quest_id: str
@@ -1192,18 +1273,18 @@ HTML_PAGE = """<!DOCTYPE html>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root {
-      --bg: #050811;
-      --surface: rgba(15, 23, 42, 0.84);
-      --border: rgba(148, 163, 184, 0.14);
-      --border-hi: rgba(56, 189, 248, 0.42);
-      --cyan: #38bdf8;
+      --bg: var(--tg-theme-bg-color, #050811);
+      --surface: var(--tg-theme-secondary-bg-color, rgba(15, 23, 42, 0.86));
+      --border: rgba(148, 163, 184, 0.16);
+      --border-hi: rgba(56, 189, 248, 0.45);
+      --cyan: var(--tg-theme-link-color, #38bdf8);
       --indigo: #818cf8;
       --emerald: #34d399;
       --usdt: #26a17b;
       --amber: #fbbf24;
       --rose: #fb7185;
-      --text: #f8fafc;
-      --muted: #94a3b8;
+      --text: var(--tg-theme-text-color, #f8fafc);
+      --muted: var(--tg-theme-hint-color, #94a3b8);
       --num: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -1213,7 +1294,7 @@ HTML_PAGE = """<!DOCTYPE html>
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
       background:
         radial-gradient(ellipse 85% 45% at 50% -8%, rgba(56, 189, 248, 0.24), transparent 65%),
-        radial-gradient(ellipse 65% 35% at 88% 15%, rgba(129, 140, 248, 0.15), transparent 60%),
+        radial-gradient(ellipse 65% 35% at 88% 15%, rgba(129, 140, 248, 0.16), transparent 60%),
         var(--bg);
       color: var(--text);
       display: flex;
@@ -1278,8 +1359,31 @@ HTML_PAGE = """<!DOCTYPE html>
     .panel.active { display: flex; animation: panelIn 0.2s ease; }
     @keyframes panelIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 
-    .hero-mine { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; }
-    .mine-wrap { position: relative; width: 216px; height: 216px; display: flex; align-items: center; justify-content: center; }
+    .hero-mine { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; }
+    .surge-banner {
+      width: 100%; max-width: 390px;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.16), rgba(56, 189, 248, 0.12));
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      border-radius: 15px; padding: 9px 12px; font-size: 11px;
+    }
+    .surge-banner.idle {
+      background: rgba(18, 27, 46, 0.72);
+      border-color: var(--border);
+      color: var(--muted);
+    }
+    .mine-wrap { position: relative; width: 220px; height: 220px; display: flex; align-items: center; justify-content: center; }
+    .orbit-ring {
+      position: absolute; width: 208px; height: 208px; border-radius: 50%;
+      border: 1.5px dashed rgba(56, 189, 248, 0.42);
+      animation: spinRing 14s linear infinite; pointer-events: none;
+    }
+    .orbit-ring.turbo {
+      border-color: rgba(251, 191, 36, 0.85);
+      box-shadow: 0 0 24px rgba(251, 191, 36, 0.25);
+      animation: spinRing 3.5s linear infinite;
+    }
+    @keyframes spinRing { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
     .ripple {
       position: absolute; width: 192px; height: 192px; border-radius: 50%;
       border: 2px solid rgba(56, 189, 248, 0.65); pointer-events: none;
@@ -1288,12 +1392,16 @@ HTML_PAGE = """<!DOCTYPE html>
     @keyframes rippleOut { 0% { opacity: 0.85; transform: scale(0.96); } 100% { opacity: 0; transform: scale(1.24); } }
     .mine-btn {
       position: relative; z-index: 2; width: 192px; height: 192px; border-radius: 50%;
-      border: 2px solid rgba(125, 211, 252, 0.6);
-      background: radial-gradient(circle at 35% 25%, rgba(56, 189, 248, 0.3), transparent 58%), linear-gradient(160deg, #172544, #070b14 78%);
+      border: 2px solid rgba(125, 211, 252, 0.62);
+      background: radial-gradient(circle at 35% 25%, rgba(56, 189, 248, 0.32), transparent 58%), linear-gradient(160deg, #172544, #070b14 78%);
       color: var(--text); cursor: pointer;
       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
-      box-shadow: 0 14px 38px rgba(2, 6, 23, 0.8), inset 0 0 22px rgba(56, 189, 248, 0.14);
+      box-shadow: 0 14px 38px rgba(2, 6, 23, 0.85), inset 0 0 22px rgba(56, 189, 248, 0.16);
       transition: transform 0.06s ease;
+    }
+    .mine-btn.turbo-mode {
+      border-color: rgba(251, 191, 36, 0.9);
+      box-shadow: 0 0 34px rgba(251, 191, 36, 0.35), inset 0 0 24px rgba(251, 191, 36, 0.22);
     }
     .mine-btn:active, .mine-btn.tapped { transform: scale(0.93); }
     .mine-title { font-size: 17px; font-weight: 800; letter-spacing: 0.06em; }
@@ -1306,6 +1414,8 @@ HTML_PAGE = """<!DOCTYPE html>
     .energy-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 7px; font-weight: 600; }
     .bar { height: 9px; border-radius: 999px; background: rgba(2, 6, 23, 0.85); overflow: hidden; }
     .fill { height: 100%; width: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--cyan), var(--indigo)); transition: width 0.2s ease; }
+    .mini-prog { height: 4px; border-radius: 999px; background: rgba(2, 6, 23, 0.75); overflow: hidden; margin-top: 6px; }
+    .mini-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #34d399); }
 
     .boost-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%; max-width: 390px; }
     .boost-btn {
@@ -1320,6 +1430,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     .sec-head { font-size: 11px; font-weight: 800; letter-spacing: 0.05em; text-transform: uppercase; color: #cbd5e1; margin-top: 4px; }
     .item-card { background: rgba(18, 27, 46, 0.9); border: 1px solid var(--border); border-radius: 16px; padding: 12px 13px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .item-card.affordable { border-color: rgba(52, 211, 153, 0.42); }
     .item-title { font-weight: 800; font-size: 13px; }
     .badge { font-size: 10px; font-weight: 700; color: #e2e8f0; background: rgba(148, 163, 184, 0.16); padding: 2px 7px; border-radius: 999px; margin-left: 6px; }
     .item-desc { font-size: 11px; color: var(--muted); margin-top: 3px; }
@@ -1372,7 +1483,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
         <div class="user-meta">
           <span class="user-name" id="userName">Майнер</span>
-          <span class="brand"><span class="dot"></span><span id="saveStatus">Стрик 1д • авто 0.00000001/с</span></span>
+          <span class="brand"><span class="dot"></span><span id="saveStatus">Стрик 1д • DB</span></span>
         </div>
       </div>
       <div class="auto-pill mono" id="autoBadge">+0.00000001/с</div>
@@ -1395,6 +1506,14 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <div class="panel active" id="panel-mine">
     <div class="hero-mine">
+      <div class="surge-banner idle" id="surgeBanner">
+        <div>
+          <div style="font-weight:800;" id="surgeTitle">⚡ Поток ядра стабилен</div>
+          <div class="mono" style="font-size:10px;" id="surgeSub">Следующий выброс через 75с</div>
+        </div>
+        <button class="btn-claim mono" id="claimSurgeBtn" style="display:none;">Забрать</button>
+      </div>
+
       <div class="vault-row">
         <div>
           <div style="font-size:11px; font-weight:800;">🏦 Офлайн-сейф (до 8ч)</div>
@@ -1404,6 +1523,7 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
 
       <div class="mine-wrap" id="mineWrap">
+        <div class="orbit-ring" id="orbitRing"></div>
         <button class="mine-btn" id="mineBtn">
           <span style="font-size:28px;">⛏</span>
           <span class="mine-title">ДОБЫТЬ</span>
@@ -1429,6 +1549,9 @@ HTML_PAGE = """<!DOCTYPE html>
       <button class="btn-gram" id="checkInvoiceBtn">Проверить оплату</button>
     </div>
 
+    <div class="sec-head">📦 Кейсы за GRAM</div>
+    <div id="casesList" style="display:flex; flex-direction:column; gap:8px;"></div>
+
     <div class="sec-head">Прокачка кликера (за GRAM)</div>
     <div id="clickUpgradesList" style="display:flex; flex-direction:column; gap:8px;"></div>
 
@@ -1440,6 +1563,15 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <div class="panel" id="panel-quests">
+    <div class="item-card affordable">
+      <div>
+        <div class="item-title" id="streakTitle">🔥 Бонус стрика (1 дн.)</div>
+        <div class="item-desc">Ежедневная награда за непрерывную активность</div>
+        <div class="item-stat mono" id="streakRewardText">+0.00001500 GRAM</div>
+      </div>
+      <button class="btn-claim mono" id="claimStreakBtn">Забрать</button>
+    </div>
+
     <div class="hint" id="questPeriodsInfo">Ежедневные обновляются раз в сутки (00:00 UTC). Недельные и месячные — очень сложные.</div>
     <div class="sec-head">Ежедневные задачи (раз в день)</div>
     <div id="dailyQuestsList" style="display:flex; flex-direction:column; gap:8px;"></div>
@@ -1502,7 +1634,7 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
 
     <div class="card" id="groupMembersCard" style="display:none;">
-      <div style="font-weight:800; font-size:14px;">Участники и история обменов</div>
+      <div style="font-weight:800; font-size:14px;">Недельный спринт и участники</div>
       <div class="hist-list" id="groupMembersList"></div>
       <div class="sec-head" style="margin-top:10px;">Последние передачи в группе</div>
       <div class="hist-list" id="groupTransfersList"><div class="hint">Обменов пока нет.</div></div>
@@ -1624,6 +1756,10 @@ HTML_PAGE = """<!DOCTYPE html>
       gram_costs: {},
       upgrades: {},
       my_servers: [],
+      cases: [],
+      surge: { active: false, seconds_left: 0, next_in_sec: 75, reward_gram: 0.000025, claimed: false },
+      streak_bonus_gram: 0.000015,
+      streak_reward_claimed: false,
       offline_vault: 0.0,
       streak_days: 1,
       boosts: { refill_cd_left: 0, turbo_cd_left: 0, turbo_active_left: 0, turbo_mult: 3.0 },
@@ -1653,7 +1789,7 @@ HTML_PAGE = """<!DOCTYPE html>
         document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
         btn.classList.add("active");
         document.getElementById(`panel-${btn.dataset.tab}`).classList.add("active");
-        if (["profile", "groups", "quests"].includes(btn.dataset.tab)) loadState();
+        if (["profile", "groups", "quests", "farm"].includes(btn.dataset.tab)) loadState();
       });
     });
 
@@ -1690,18 +1826,24 @@ HTML_PAGE = """<!DOCTYPE html>
     function renderGramList(containerId, items) {
       const el = document.getElementById(containerId);
       el.innerHTML = "";
+      const bal = Number(state.balance || 0);
       items.forEach(item => {
         const lvl = (state.levels && state.levels[item.id]) || 0;
-        const cost = (state.gram_costs && state.gram_costs[item.id]) || 0.00004;
+        const cost = Number((state.gram_costs && state.gram_costs[item.id]) || 0.00004);
+        const canAfford = bal >= cost;
+        const pct = Math.max(0, Math.min(100, (bal / Math.max(1e-12, cost)) * 100));
+        const lack = Math.max(0, cost - bal);
+
         const card = document.createElement("div");
-        card.className = "item-card";
+        card.className = `item-card ${canAfford ? "affordable" : ""}`;
         card.innerHTML = `
-          <div>
+          <div style="flex:1; min-width:0;">
             <div class="item-title">${item.title}<span class="badge mono">ур. ${lvl}</span></div>
             <div class="item-desc">${item.desc}</div>
-            <div class="item-stat mono">${item.bonus}</div>
+            <div class="item-stat mono">${item.bonus} • ${canAfford ? '<span class="ok">Хватает GRAM</span>' : `Нужно ещё ${lack.toFixed(8)}`}</div>
+            <div class="mini-prog"><div class="mini-fill" style="width:${pct.toFixed(1)}%;"></div></div>
           </div>
-          <button class="btn-gram mono">${Number(cost).toFixed(8)}<br/>GRAM</button>
+          <button class="btn-gram mono">${cost.toFixed(8)}<br/>GRAM</button>
         `;
         card.querySelector("button").addEventListener("click", () => buyGramUpgrade(item.id));
         el.appendChild(card);
@@ -1709,6 +1851,25 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     function renderFarm() {
+      const cEl = document.getElementById("casesList");
+      cEl.innerHTML = "";
+      const bal = Number(state.balance || 0);
+      (state.cases || []).forEach(c => {
+        const cost = Number(c.cost_gram || 0);
+        const canAfford = bal >= cost;
+        const card = document.createElement("div");
+        card.className = `item-card ${canAfford ? "affordable" : ""}`;
+        card.innerHTML = `
+          <div>
+            <div class="item-title">${c.title}</div>
+            <div class="item-desc">${c.desc}</div>
+          </div>
+          <button class="btn-claim mono">${cost.toFixed(6)}<br/>Открыть</button>
+        `;
+        card.querySelector("button").addEventListener("click", () => openCase(c.id));
+        cEl.appendChild(card);
+      });
+
       renderGramList("clickUpgradesList", CLICK_ITEMS);
       renderGramList("gramMinersList", GRAM_SERVER_ITEMS);
 
@@ -1754,6 +1915,20 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     function renderQuests() {
+      const streak = Number(state.streak_days || 1);
+      const stBonus = Number(state.streak_bonus_gram || 0.000015);
+      const stClaimed = Boolean(state.streak_reward_claimed);
+      document.getElementById("streakTitle").textContent = `🔥 Бонус стрика (${streak} дн.)`;
+      document.getElementById("streakRewardText").textContent = `+${stBonus.toFixed(8)} GRAM`;
+      const stBtn = document.getElementById("claimStreakBtn");
+      if (stClaimed) {
+        stBtn.className = "btn-disabled mono";
+        stBtn.textContent = "Получено";
+      } else {
+        stBtn.className = "btn-claim mono";
+        stBtn.textContent = "Забрать";
+      }
+
       const pk = state.period_keys || {};
       document.getElementById("questPeriodsInfo").textContent =
         `День: ${pk.daily || "—"} (раз в сутки) • Неделя: ${pk.weekly || "—"} • Месяц: ${pk.monthly || "—"}`;
@@ -1825,13 +2000,13 @@ HTML_PAGE = """<!DOCTYPE html>
       }
 
       const mList = document.getElementById("groupMembersList");
-      mList.innerHTML = (grp.members || []).map(m => {
+      mList.innerHTML = (grp.members || []).map((m, idx) => {
         const srvText = (m.servers || []).map(s => `${s.title} x${s.count}`).join(", ") || "серверов нет";
         return `
           <div class="hist-row">
             <div>
-              <div class="hist-title">${m.name} ${m.is_me ? '<span class="badge">ВЫ</span>' : ""}</div>
-              <div class="hist-sub">Серверы: ${srvText}</div>
+              <div class="hist-title"><span class="mono" style="color:var(--amber);">#${idx + 1}</span> ${m.name} ${m.is_me ? '<span class="badge">ВЫ</span>' : ""}</div>
+              <div class="hist-sub mono">Неделя: ${Number(m.weekly_taps || 0)} тапов • ${srvText}</div>
             </div>
             <div class="mono" style="font-weight:800; text-align:right;">${Number(m.balance).toFixed(8)} GRAM</div>
           </div>
@@ -1960,6 +2135,31 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }
 
+    function renderSurge() {
+      const s = state.surge || {};
+      const banner = document.getElementById("surgeBanner");
+      const title = document.getElementById("surgeTitle");
+      const sub = document.getElementById("surgeSub");
+      const btn = document.getElementById("claimSurgeBtn");
+
+      if (s.active && !s.claimed) {
+        banner.className = "surge-banner";
+        title.textContent = "⚡ Выброс потока в ядре!";
+        sub.textContent = `Бонус +${Number(s.reward_gram || 0.000025).toFixed(6)} GRAM • осталось ${s.seconds_left || 0}с`;
+        btn.style.display = "inline-block";
+      } else if (s.active && s.claimed) {
+        banner.className = "surge-banner idle";
+        title.textContent = "⚡ Выброс собран";
+        sub.textContent = `Следующий через ~${s.next_in_sec || 60}с`;
+        btn.style.display = "none";
+      } else {
+        banner.className = "surge-banner idle";
+        title.textContent = "⚡ Мониторинг потока ядра";
+        sub.textContent = `Следующий выброс через ${s.next_in_sec || 0}с`;
+        btn.style.display = "none";
+      }
+    }
+
     function render() {
       const effTap = currentTapPower();
       const tapStr = Number(effTap).toFixed(8);
@@ -1976,6 +2176,11 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("energyFill").style.width = `${Math.max(0, Math.min(100, (state.energy / Math.max(1, state.max_energy)) * 100))}%`;
       document.getElementById("saveStatus").textContent = `Стрик ${streak}д • ${state.storage_backend || "DB"}`;
 
+      const ring = document.getElementById("orbitRing");
+      const mBtn = document.getElementById("mineBtn");
+      ring.classList.toggle("turbo", turboAct);
+      mBtn.classList.toggle("turbo-mode", turboAct);
+
       const refCd = Number((state.boosts && state.boosts.refill_cd_left) || 0);
       const turbCd = Number((state.boosts && state.boosts.turbo_cd_left) || 0);
       const turbActLeft = Number((state.boosts && state.boosts.turbo_active_left) || 0);
@@ -1984,6 +2189,7 @@ HTML_PAGE = """<!DOCTYPE html>
         ? `🔥 Активно ${turbActLeft}с`
         : (turbCd > 0 ? `🔥 КД ${turbCd}с` : "🔥 Турбо x3 (20с)");
 
+      renderSurge();
       renderFarm();
       renderQuests();
       renderGroups();
@@ -2061,6 +2267,17 @@ HTML_PAGE = """<!DOCTYPE html>
         if (state.boosts.turbo_cd_left > 0) state.boosts.turbo_cd_left -= 1;
         if (state.boosts.turbo_active_left > 0) state.boosts.turbo_active_left -= 1;
       }
+      if (state.surge) {
+        if (state.surge.active) {
+          state.surge.seconds_left = Math.max(0, Number(state.surge.seconds_left || 0) - 1);
+          if (state.surge.seconds_left === 0) {
+            state.surge.active = false;
+            state.surge.next_in_sec = 59;
+          }
+        } else {
+          state.surge.next_in_sec = Math.max(0, Number(state.surge.next_in_sec || 0) - 1);
+        }
+      }
       render();
     }, 1000);
 
@@ -2086,6 +2303,20 @@ HTML_PAGE = """<!DOCTYPE html>
         await loadState();
       }
     }, 1200);
+
+    document.getElementById("claimSurgeBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_URL}/api/claim-event`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Выброс недоступен");
+      state = data.user;
+      if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+      render();
+      tg.showAlert(`Собрано с выброса: +${Number(data.reward_gram).toFixed(6)} GRAM!`);
+    });
 
     document.getElementById("claimVaultBtn").addEventListener("click", async () => {
       const res = await fetch(`${API_URL}/api/claim-vault`, {
@@ -2126,6 +2357,20 @@ HTML_PAGE = """<!DOCTYPE html>
       tg.showAlert("Турбо x3 активировано на 20 секунд!");
     });
 
+    async function openCase(caseId) {
+      const res = await fetch(`${API_URL}/api/open-case`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, case_id: caseId })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Не удалось открыть кейс");
+      state = data.user;
+      if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+      render();
+      tg.showAlert(`🎁 Выпало: ${data.drop_label}`);
+    }
+
     async function buyGramUpgrade(upgradeId) {
       const res = await fetch(`${API_URL}/api/buy-gram-upgrade`, {
         method: "POST",
@@ -2138,6 +2383,20 @@ HTML_PAGE = """<!DOCTYPE html>
       if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
       render();
     }
+
+    document.getElementById("claimStreakBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_URL}/api/claim-streak`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Награда за стрик уже получена");
+      state = data.user;
+      if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+      render();
+      tg.showAlert(`Бонус стрика +${Number(data.reward).toFixed(8)} GRAM получен!`);
+    });
 
     async function claimQuest(questId) {
       const res = await fetch(`${API_URL}/api/claim-quest`, {
@@ -2450,6 +2709,102 @@ def api_mine(payload: TapPayload):
         (new_balance, new_energy, new_total_taps, new_d_taps, new_w_taps, new_m_taps, now, now, uid),
     )
     return get_user_dict(uid)
+
+
+@app.post("/api/claim-event")
+def api_claim_event(payload: AuthPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    user = sync_user(uid, uname)
+    now = time.time()
+    surge = get_surge_state(now)
+    if not surge["active"]:
+        raise HTTPException(status_code=400, detail="Сейчас нет активного выброса потока")
+
+    row = db.fetchone("SELECT balance, last_surge_claimed FROM users WHERE user_id = ?", (uid,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    if str(row[1] or "") == surge["cycle_id"]:
+        raise HTTPException(status_code=400, detail="Вы уже забрали бонус с этого выброса")
+
+    reward = float(SURGE_REWARD_GRAM)
+    new_bal = round(float(row[0] or 0.0) + reward, 10)
+    db.execute(
+        "UPDATE users SET balance = ?, last_surge_claimed = ? WHERE user_id = ?",
+        (new_bal, surge["cycle_id"], uid),
+    )
+    return {"ok": True, "reward_gram": reward, "user": get_user_dict(uid)}
+
+
+@app.post("/api/open-case")
+def api_open_case(payload: OpenCasePayload):
+    box = CASES.get(payload.case_id)
+    if not box:
+        raise HTTPException(status_code=404, detail="Кейс не найден")
+
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    user = sync_user(uid, uname)
+
+    cost = float(box["cost_gram"])
+    bal = float(user["balance"] or 0.0)
+    if bal < cost:
+        raise HTTPException(status_code=400, detail=f"Нужно {cost:.6f} GRAM для открытия кейса")
+
+    pool = box["pool"]
+    weights = [int(p["weight"]) for p in pool]
+    chosen = random.choices(pool, weights=weights, k=1)[0]
+
+    new_bal = round(bal - cost, 10)
+    new_power = float(user["tap_power"])
+    new_auto = float(user["auto_per_sec"])
+    new_energy = float(user["energy"])
+    max_e = int(user["max_energy"])
+
+    p_stats = user.get("period_stats") or {}
+    new_d_spent = round(float(p_stats.get("daily_gram_spent", 0.0)) + cost, 10)
+    new_w_spent = round(float(p_stats.get("weekly_gram_spent", 0.0)) + cost, 10)
+    new_m_spent = round(float(p_stats.get("monthly_gram_spent", 0.0)) + cost, 10)
+
+    if chosen["type"] == "gram":
+        new_bal = round(new_bal + float(chosen["value"]), 10)
+    elif chosen["type"] == "energy_full":
+        new_energy = float(max_e)
+    elif chosen["type"] == "power_boost":
+        new_power = round(new_power + float(chosen["value"]), 10)
+    elif chosen["type"] == "auto_boost":
+        new_auto = round(new_auto + float(chosen["value"]), 10)
+
+    db.execute(
+        """UPDATE users
+           SET balance = ?, tap_power = ?, auto_per_sec = ?, energy = ?,
+               daily_gram_spent = ?, weekly_gram_spent = ?, monthly_gram_spent = ?
+           WHERE user_id = ?""",
+        (new_bal, new_power, new_auto, new_energy, new_d_spent, new_w_spent, new_m_spent, uid),
+    )
+    return {"ok": True, "drop_label": chosen["label"], "user": get_user_dict(uid)}
+
+
+@app.post("/api/claim-streak")
+def api_claim_streak(payload: AuthPayload):
+    data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    user = sync_user(uid, uname)
+    d_key, _, _ = get_period_keys(time.time())
+
+    row = db.fetchone("SELECT balance, streak_days, streak_reward_day FROM users WHERE user_id = ?", (uid,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    if str(row[2] or "") == d_key:
+        raise HTTPException(status_code=400, detail="Бонус за стрик сегодня уже получен")
+
+    reward = calc_streak_bonus(int(row[1] or 1))
+    new_bal = round(float(row[0] or 0.0) + reward, 10)
+    db.execute(
+        "UPDATE users SET balance = ?, streak_reward_day = ? WHERE user_id = ?",
+        (new_bal, d_key, uid),
+    )
+    return {"ok": True, "reward": reward, "user": get_user_dict(uid)}
 
 
 @app.post("/api/claim-vault")
