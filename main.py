@@ -795,13 +795,13 @@ async def restore_db_from_telegram():
         logger.warning("Не удалось восстановить базу из Telegram: %s", e)
 
 
-async def push_db_to_telegram(force: bool = False):
+async def push_db_to_telegram(force: bool = False) -> bool:
     global _db_dirty
     if USE_PG or not BACKUP_CHAT_ID or not os.path.exists(SQLITE_PATH):
-        return
+        return False
     async with _backup_lock:
         if not _db_dirty and not force:
-            return
+            return False
         try:
             snap = await asyncio.to_thread(_build_sqlite_snapshot_bytes)
             filename = os.path.basename(SQLITE_PATH) or "gram_miner.db"
@@ -822,8 +822,10 @@ async def push_db_to_telegram(force: bool = False):
                 logger.warning("Не удалось закрепить бэкап в канале: %s", e)
             _db_dirty = False
             logger.info("Бэкап %s отправлен в Telegram", filename)
+            return True
         except Exception as e:
             logger.warning("Ошибка отправки бэкапа в Telegram: %s", e)
+            return False
 
 
 async def db_backup_loop():
@@ -1375,6 +1377,87 @@ def get_global_stats(current_user_id: int) -> dict:
     }
 
 
+def get_admin_overview_payload() -> dict:
+    agg = db.fetchone(
+        """SELECT COUNT(*), COALESCE(SUM(balance), 0.0),
+                  COALESCE(SUM(total_taps), 0), COALESCE(SUM(auto_per_sec), 0.0)
+           FROM users"""
+    ) or (0, 0.0, 0, 0.0)
+    grp_cnt = (db.fetchone("SELECT COUNT(*) FROM groups") or (0,))[0]
+
+    wd_rows = db.fetchall(
+        """SELECT w.id, w.user_id, u.username, w.amount_gram, w.destination, w.status, w.created_at
+           FROM withdrawals w
+           LEFT JOIN users u ON u.user_id = w.user_id
+           ORDER BY CASE WHEN w.status = 'pending' THEN 0 ELSE 1 END, w.id DESC
+           LIMIT 20"""
+    )
+    withdrawals = [
+        {
+            "id": int(r[0]),
+            "user_id": int(r[1]),
+            "username": str(r[2] or ""),
+            "amount_gram": round(float(r[3] or 0.0), 8),
+            "destination": str(r[4] or ""),
+            "status": str(r[5] or "pending"),
+            "created_at": float(r[6] or 0.0),
+        }
+        for r in wd_rows
+    ]
+
+    dep_rows = db.fetchall(
+        """SELECT d.id, d.user_id, u.username, d.amount_gram, d.tx_hash, d.status, d.created_at
+           FROM gram_deposits d
+           LEFT JOIN users u ON u.user_id = d.user_id
+           ORDER BY CASE WHEN d.status = 'pending' THEN 0 ELSE 1 END, d.id DESC
+           LIMIT 15"""
+    )
+    deposits = [
+        {
+            "id": int(r[0]),
+            "user_id": int(r[1]),
+            "username": str(r[2] or ""),
+            "amount_gram": round(float(r[3] or 0.0), 8),
+            "tx_hash": str(r[4] or ""),
+            "status": str(r[5] or "pending"),
+            "created_at": float(r[6] or 0.0),
+        }
+        for r in dep_rows
+    ]
+
+    return {
+        "total_users": int(agg[0] or 0),
+        "total_groups": int(grp_cnt or 0),
+        "total_balance_gram": round(float(agg[1] or 0.0), 8),
+        "total_taps_all": int(agg[2] or 0),
+        "backup_enabled": bool(not USE_PG and BACKUP_CHAT_ID),
+        "withdrawals": withdrawals,
+        "deposits": deposits,
+    }
+
+
+def get_admin_user_payload(target_id: int) -> dict:
+    r = db.fetchone(
+        """SELECT user_id, username, balance, total_taps, referrals_count,
+                  withdraw_unlocked, group_id, tap_power, auto_per_sec
+           FROM users WHERE user_id = ?""",
+        (int(target_id),),
+    )
+    if not r:
+        raise HTTPException(status_code=404, detail="Игрок не найден")
+    return {
+        "user_id": int(r[0]),
+        "username": str(r[1] or ""),
+        "balance": round(float(r[2] or 0.0), 10),
+        "total_taps": int(r[3] or 0),
+        "referrals_count": int(r[4] or 0),
+        "withdraw_unlocked": bool(int(r[5] or 0)),
+        "group_id": int(r[6]) if r[6] is not None else None,
+        "tap_power": round(float(r[7] or 0.0), 10),
+        "auto_per_sec": round(float(r[8] or 0.0), 10),
+    }
+
+
 def get_user_dict(user_id: int):
     now = time.time()
     r = db.fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
@@ -1539,7 +1622,7 @@ def sync_user(user_id: int, username: str = ""):
     new_vault = round(float(row[26] or 0.0) + vault_gain, 10)
     cooled_heat, _ = compute_heat_state(
         float(row[37] if len(row) > 37 and row[37] is not None else 0.0),
-        float(row[38] if len(row) > 38 and row[38] is not None else now),
+        float(row[38] if len(r := row) > 38 and r[38] is not None else now),
         now,
     )
 
@@ -1655,6 +1738,14 @@ def extract_user_id(data: dict) -> tuple[int, str]:
     return int(u["id"]), u.get("username", "")
 
 
+def require_admin_user(init_data: str) -> tuple[int, str]:
+    data = verify_telegram_webapp_data(init_data, BOT_TOKEN)
+    uid, uname = extract_user_id(data)
+    if not _is_admin(uid):
+        raise HTTPException(status_code=403, detail="Доступ разрешён только администратору")
+    return uid, uname
+
+
 async def cryptopay_request(method: str, params: dict | None = None) -> dict:
     if not CRYPTO_PAY_TOKEN:
         raise HTTPException(status_code=500, detail="Не задан CRYPTO_PAY_TOKEN на сервере")
@@ -1737,6 +1828,100 @@ async def send_ton_payout(to_address: str, ton_amount: float, comment: str = "")
         if resp.status_code >= 400 or data.get("error"):
             raise RuntimeError(f"TonAPI error: {data.get('error') or resp.text}")
         return str(data.get("message_hash") or data.get("hash") or "sent")
+
+
+async def process_withdrawal_decision(wid: int, approve: bool) -> tuple[bool, str]:
+    row = db.fetchone("SELECT user_id, amount_gram, destination, status FROM withdrawals WHERE id = ?", (wid,))
+    if not row:
+        return False, "Заявка не найдена"
+    uid, amt, dest, status = int(row[0]), float(row[1]), str(row[2] or ""), str(row[3])
+    if status != "pending":
+        return False, f"Заявка уже обработана ({status})"
+
+    if approve:
+        payout_note = ""
+        if TON_SENDER_MNEMONIC and GRAM_TO_TON_RATE > 0 and _is_ton_address(dest):
+            ton_amt = round(amt * GRAM_TO_TON_RATE, 6)
+            try:
+                tx_hash = await send_ton_payout(
+                    to_address=dest,
+                    ton_amount=ton_amt,
+                    comment=f"Gram Miner #{wid}",
+                )
+                payout_note = f"\n⛓️ Отправлено в TON: <b>{ton_amt} TON</b> (<code>{tx_hash}</code>)"
+            except Exception as e:
+                return False, f"Ошибка отправки TON: {e}"
+        elif CRYPTO_PAY_TOKEN and GRAM_TO_PAYOUT_RATE > 0:
+            payout_amt = round(amt * GRAM_TO_PAYOUT_RATE, 8)
+            target_tg_id = _parse_tg_user_id(dest) or uid
+            if payout_amt > 0:
+                try:
+                    tx = await cryptopay_transfer(
+                        user_id=target_tg_id,
+                        amount=payout_amt,
+                        spend_id=f"wd_{wid}_{uuid.uuid4().hex[:8]}",
+                        comment=f"Gram Miner: вывод #{wid} ({amt:.8f} GRAM)",
+                    )
+                    tx_id = tx.get("transfer_id", "")
+                    payout_note = f"\n💸 Автоперевод: <b>{payout_amt} {PAYOUT_ASSET}</b> (ID <code>{tx_id}</code>)"
+                except Exception as e:
+                    return False, f"Ошибка автоперевода: {e}"
+
+        db.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (wid,))
+        try:
+            await bot.send_message(
+                uid,
+                f"✅ Ваша заявка на вывод <b>{amt:.8f} GRAM</b> одобрена!{payout_note}",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        return True, f"Заявка #{wid} одобрена"
+
+    db.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", (wid,))
+    db.execute(
+        "UPDATE users SET balance = ROUND(balance + ?, 10), gram_withdrawn = ROUND(GREATEST(0, COALESCE(gram_withdrawn, 0) - ?), 10) WHERE user_id = ?"
+        if USE_PG
+        else "UPDATE users SET balance = ROUND(balance + ?, 10), gram_withdrawn = ROUND(MAX(0, COALESCE(gram_withdrawn, 0) - ?), 10) WHERE user_id = ?",
+        (amt, amt, uid),
+    )
+    try:
+        await bot.send_message(
+            uid,
+            f"❌ Заявка на вывод <b>{amt:.8f} GRAM</b> отклонена. Средства возвращены на баланс.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+    return True, f"Заявка #{wid} отклонена, GRAM возвращены"
+
+
+async def process_deposit_decision(dep_id: int, approve: bool) -> tuple[bool, str]:
+    row = db.fetchone("SELECT user_id, amount_gram, status FROM gram_deposits WHERE id = ?", (dep_id,))
+    if not row:
+        return False, "Заявка не найдена"
+    uid, amt, status = int(row[0]), float(row[1]), str(row[2])
+    if status != "pending":
+        return False, f"Заявка уже обработана ({status})"
+
+    if approve:
+        db.execute("UPDATE gram_deposits SET status = 'approved' WHERE id = ?", (dep_id,))
+        db.execute(
+            "UPDATE users SET balance = ROUND(balance + ?, 10), gram_deposited = ROUND(COALESCE(gram_deposited, 0) + ?, 10) WHERE user_id = ?",
+            (amt, amt, uid),
+        )
+        try:
+            await bot.send_message(uid, f"✅ Ваш депозит <b>{amt:.8f} GRAM</b> подтверждён и зачислен!", parse_mode="HTML")
+        except Exception:
+            pass
+        return True, f"Депозит #{dep_id} зачислен"
+
+    db.execute("UPDATE gram_deposits SET status = 'rejected' WHERE id = ?", (dep_id,))
+    try:
+        await bot.send_message(uid, f"❌ Заявка на депозит <b>{amt:.8f} GRAM</b> отклонена.", parse_mode="HTML")
+    except Exception:
+        pass
+    return True, f"Депозит #{dep_id} отклонён"
 
 
 async def refresh_market_rates_once() -> dict:
@@ -1890,6 +2075,24 @@ class GramActionPayload(BaseModel):
     tx_hash: str = ""
 
 
+class AdminLookupUserPayload(BaseModel):
+    init_data: str
+    target_user_id: int
+
+
+class AdminBalancePayload(BaseModel):
+    init_data: str
+    target_user_id: int
+    mode: str = "delta"
+    amount: float
+
+
+class AdminRequestActionPayload(BaseModel):
+    init_data: str
+    request_id: int
+    approve: bool
+
+
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -1974,6 +2177,9 @@ HTML_PAGE = """<!DOCTYPE html>
       border-radius: 16px;
       border: 1px solid rgba(148, 163, 184, 0.18);
     }
+    .tabs.has-admin {
+      grid-template-columns: repeat(7, 1fr);
+    }
     .tab-btn {
       border: 1px solid transparent;
       background: transparent;
@@ -1981,7 +2187,7 @@ HTML_PAGE = """<!DOCTYPE html>
       padding: 8px 2px;
       border-radius: 12px;
       font-weight: 800;
-      font-size: 8.5px;
+      font-size: 8px;
       line-height: 1.25;
       cursor: pointer;
     }
@@ -2093,6 +2299,14 @@ HTML_PAGE = """<!DOCTYPE html>
       background: linear-gradient(135deg, #34d399, #059669);
       color: #04130d; font-weight: 900; font-size: 11px; cursor: pointer; white-space: nowrap;
     }
+    .btn-reject {
+      border: 1px solid rgba(251, 113, 133, 0.45); border-radius: 11px; padding: 7px 10px;
+      background: rgba(251, 113, 133, 0.16); color: #fecdd3; font-weight: 800; font-size: 10px; cursor: pointer; white-space: nowrap;
+    }
+    .btn-approve {
+      border: none; border-radius: 11px; padding: 7px 10px;
+      background: linear-gradient(135deg, #34d399, #059669); color: #04130d; font-weight: 900; font-size: 10px; cursor: pointer; white-space: nowrap;
+    }
     .btn-disabled {
       border: 1px solid var(--border); border-radius: 13px; padding: 10px 11px;
       background: rgba(30, 41, 59, 0.55); color: var(--muted); font-weight: 700; font-size: 10px; white-space: nowrap;
@@ -2107,6 +2321,8 @@ HTML_PAGE = """<!DOCTYPE html>
       background: linear-gradient(135deg, #38bdf8, #4f46e5);
       color: #fff; font-weight: 800; font-size: 12px; cursor: pointer;
     }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+    .row-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px; }
     .input, .select {
       width: 100%; margin-top: 7px;
       background: rgba(2, 6, 23, 0.85); border: 1px solid var(--border); border-radius: 12px;
@@ -2124,7 +2340,7 @@ HTML_PAGE = """<!DOCTYPE html>
     }
     .stat-k { font-size: 10px; color: var(--muted); text-transform: uppercase; font-weight: 700; }
     .stat-v { font-size: 12px; font-weight: 800; margin-top: 3px; color: #f1f5f9; }
-    .hist-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; max-height: 210px; overflow-y: auto; }
+    .hist-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; max-height: 220px; overflow-y: auto; }
     .hist-row {
       display: flex; justify-content: space-between; align-items: center; gap: 8px;
       background: rgba(2, 6, 23, 0.56); border: 1px solid rgba(148, 163, 184, 0.12);
@@ -2194,13 +2410,14 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <div class="tabs">
+  <div class="tabs" id="tabsBar">
     <button class="tab-btn active" data-tab="mine">🪩 Майн</button>
     <button class="tab-btn" data-tab="farm">🚀 Ферма</button>
     <button class="tab-btn" data-tab="quests">🎯 Задачи</button>
     <button class="tab-btn" data-tab="groups">🛡️ Группы</button>
     <button class="tab-btn" data-tab="ref">💰 Вывод и пополнение</button>
     <button class="tab-btn" data-tab="profile">🌟 Профиль</button>
+    <button class="tab-btn" data-tab="admin" id="adminTabBtn" style="display:none;">🛠️ Админ</button>
   </div>
 
   <div class="panel active" id="panel-mine">
@@ -2426,6 +2643,52 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="panel" id="panel-admin">
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-weight:800; font-size:14px;">🛠️ Панель администратора</span>
+        <button type="button" class="btn-sec mono" id="adminRefreshBtn" style="width:auto; margin-top:0; padding:6px 10px; font-size:10px;">🔄 Обновить</button>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-box"><div class="stat-k">👥 Игроков</div><div class="stat-v mono" id="admUsers">0</div></div>
+        <div class="stat-box"><div class="stat-k">🛡️ Групп</div><div class="stat-v mono" id="admGroups">0</div></div>
+        <div class="stat-box"><div class="stat-k">💎 Сумма GRAM</div><div class="stat-v mono" id="admBalance">0.00000000</div></div>
+        <div class="stat-box"><div class="stat-k">⚡ Кликов всего</div><div class="stat-v mono" id="admTaps">0</div></div>
+      </div>
+      <button type="button" class="btn-sec" id="adminBackupBtn">💾 Сохранить бэкап БД в Telegram</button>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:800; font-size:14px;">👤 Управление игроком</div>
+      <div style="display:flex; gap:8px; margin-top:7px;">
+        <input class="input mono" id="adminTargetId" type="number" placeholder="Telegram ID игрока" style="margin-top:0;" />
+        <button type="button" class="btn-gram" id="adminFindUserBtn">Найти</button>
+      </div>
+      <div class="hint mono" id="adminUserCard">Введите ID игрока и нажмите «Найти».</div>
+      <input class="input mono" id="adminBalValue" type="number" step="any" placeholder="Сумма GRAM (дельта или новый баланс)" />
+      <div class="row-3">
+        <button type="button" class="btn-claim mono" id="adminAddBalBtn">+ Дельта</button>
+        <button type="button" class="btn-reject mono" id="adminSubBalBtn">- Дельта</button>
+        <button type="button" class="btn-gram mono" id="adminSetBalBtn">Задать</button>
+      </div>
+      <div class="row-3">
+        <button type="button" class="btn-sec mono" style="margin-top:0; padding:7px;" data-quick-delta="10">+10</button>
+        <button type="button" class="btn-sec mono" style="margin-top:0; padding:7px;" data-quick-delta="50">+50</button>
+        <button type="button" class="btn-sec mono" style="margin-top:0; padding:7px;" data-quick-delta="-10">-10</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:800; font-size:14px;">📤 Заявки на вывод GRAM</div>
+      <div class="hist-list" id="adminWithdrawsList"><div class="hint">Загрузка заявок...</div></div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:800; font-size:14px;">📥 Заявки на депозит GRAM</div>
+      <div class="hist-list" id="adminDepositsList"><div class="hint">Загрузка депозитов...</div></div>
+    </div>
+  </div>
+
   <div class="roulette-modal" id="rouletteModal">
     <div class="roulette-box">
       <div class="roulette-head">
@@ -2495,6 +2758,7 @@ HTML_PAGE = """<!DOCTYPE html>
     let state = {
       user_id: tgUser ? tgUser.id : 0,
       username: tgUser ? (tgUser.username || "") : "",
+      is_admin: false,
       balance: 0.0,
       gram_deposited: 0.0,
       gram_withdrawn: 0.0,
@@ -2541,6 +2805,8 @@ HTML_PAGE = """<!DOCTYPE html>
     let activeInvoiceId = null;
     let rouletteSpinning = false;
     let pendingRouletteUser = null;
+    let adminOverview = null;
+    let adminFoundUser = null;
 
     document.querySelectorAll(".tab-btn").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -2548,7 +2814,8 @@ HTML_PAGE = """<!DOCTYPE html>
         document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
         btn.classList.add("active");
         document.getElementById(`panel-${btn.dataset.tab}`).classList.add("active");
-        if (["profile", "groups", "quests", "farm", "ref"].includes(btn.dataset.tab)) loadState();
+        if (btn.dataset.tab === "admin") loadAdminOverview();
+        else if (["profile", "groups", "quests", "farm", "ref"].includes(btn.dataset.tab)) loadState();
       });
     });
 
@@ -2826,6 +3093,80 @@ HTML_PAGE = """<!DOCTYPE html>
         : `<div class="hint">Участников пока нет.</div>`;
     }
 
+    function renderAdminPanel() {
+      const isAdm = Boolean(state.is_admin);
+      const tabBtn = document.getElementById("adminTabBtn");
+      const tabsBar = document.getElementById("tabsBar");
+      tabBtn.style.display = isAdm ? "block" : "none";
+      tabsBar.className = isAdm ? "tabs has-admin" : "tabs";
+      if (!isAdm) return;
+
+      const ov = adminOverview || {};
+      document.getElementById("admUsers").textContent = String(ov.total_users || 0);
+      document.getElementById("admGroups").textContent = String(ov.total_groups || 0);
+      document.getElementById("admBalance").textContent = Number(ov.total_balance_gram || 0).toFixed(8);
+      document.getElementById("admTaps").textContent = String(ov.total_taps_all || 0);
+      document.getElementById("adminBackupBtn").style.display = ov.backup_enabled ? "block" : "none";
+
+      if (adminFoundUser) {
+        document.getElementById("adminUserCard").innerHTML =
+          `#${adminFoundUser.user_id} (${adminFoundUser.username ? "@" + adminFoundUser.username : "без юзернейма"}) • ` +
+          `Баланс: <b>${Number(adminFoundUser.balance).toFixed(8)} GRAM</b> • ` +
+          `Кликов: ${adminFoundUser.total_taps} • Друзей: ${adminFoundUser.referrals_count} • ` +
+          `Взнос: ${adminFoundUser.withdraw_unlocked ? "да" : "нет"}`;
+      }
+
+      const wds = ov.withdrawals || [];
+      const wdEl = document.getElementById("adminWithdrawsList");
+      wdEl.innerHTML = wds.length ? "" : `<div class="hint">Заявок на вывод нет.</div>`;
+      wds.forEach(w => {
+        const row = document.createElement("div");
+        row.className = "hist-row";
+        const isPending = w.status === "pending";
+        row.innerHTML = `
+          <div style="min-width:0;">
+            <div class="hist-title mono">#${w.id} • ID ${w.user_id} • <b>${Number(w.amount_gram).toFixed(4)} GRAM</b></div>
+            <div class="hist-sub">${w.destination || "—"} • <span class="${isPending ? "warn" : "ok"}">${w.status}</span></div>
+          </div>
+          <div style="display:flex; gap:6px; flex-shrink:0;">
+            ${isPending
+              ? `<button type="button" class="btn-approve" data-act="ok">✅</button><button type="button" class="btn-reject" data-act="no">❌</button>`
+              : `<span class="badge">${w.status}</span>`}
+          </div>
+        `;
+        if (isPending) {
+          row.querySelector('[data-act="ok"]').addEventListener("click", () => decideWithdraw(w.id, true));
+          row.querySelector('[data-act="no"]').addEventListener("click", () => decideWithdraw(w.id, false));
+        }
+        wdEl.appendChild(row);
+      });
+
+      const deps = ov.deposits || [];
+      const depEl = document.getElementById("adminDepositsList");
+      depEl.innerHTML = deps.length ? "" : `<div class="hint">Заявок на депозит нет.</div>`;
+      deps.forEach(d => {
+        const row = document.createElement("div");
+        row.className = "hist-row";
+        const isPending = d.status === "pending";
+        row.innerHTML = `
+          <div style="min-width:0;">
+            <div class="hist-title mono">#${d.id} • ID ${d.user_id} • <b>${Number(d.amount_gram).toFixed(6)} GRAM</b></div>
+            <div class="hist-sub">${d.tx_hash || "без хэша"} • <span class="${isPending ? "warn" : "ok"}">${d.status}</span></div>
+          </div>
+          <div style="display:flex; gap:6px; flex-shrink:0;">
+            ${isPending
+              ? `<button type="button" class="btn-approve" data-act="ok">✅</button><button type="button" class="btn-reject" data-act="no">❌</button>`
+              : `<span class="badge">${d.status}</span>`}
+          </div>
+        `;
+        if (isPending) {
+          row.querySelector('[data-act="ok"]').addEventListener("click", () => decideDeposit(d.id, true));
+          row.querySelector('[data-act="no"]').addEventListener("click", () => decideDeposit(d.id, false));
+        }
+        depEl.appendChild(row);
+      });
+    }
+
     function renderHeatAndBoss() {
       const h = Math.max(0, Math.min(100, Number(state.heat || 0)));
       document.getElementById("heatTitle").textContent = `🌡️ Нагрев ядра: ${Math.round(h)}%`;
@@ -2882,6 +3223,7 @@ HTML_PAGE = """<!DOCTYPE html>
       renderGroups();
       renderRefWithdraw();
       renderProfileAndStats();
+      renderAdminPanel();
     }
 
     function runCaseRoulette(caseId, winLabel, caseTitle, nextUserState) {
@@ -2975,6 +3317,82 @@ HTML_PAGE = """<!DOCTYPE html>
       } catch (e) {}
     }
 
+    async function loadAdminOverview() {
+      if (!initData || !state.is_admin) return;
+      try {
+        const res = await fetch(`${API_URL}/api/admin/overview`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ init_data: initData })
+        });
+        if (res.ok) {
+          adminOverview = await res.json();
+          renderAdminPanel();
+        }
+      } catch (e) {}
+    }
+
+    async function adminFindUser() {
+      const targetId = parseInt(document.getElementById("adminTargetId").value, 10);
+      if (!targetId) return tg.showAlert("Введите корректный ID игрока");
+      const res = await fetch(`${API_URL}/api/admin/user`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, target_user_id: targetId })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Игрок не найден");
+      adminFoundUser = data.target_user;
+      renderAdminPanel();
+    }
+
+    async function adminChangeBalance(mode, customAmount) {
+      const targetId = parseInt(document.getElementById("adminTargetId").value, 10);
+      const amt = customAmount !== undefined ? Number(customAmount) : parseFloat(document.getElementById("adminBalValue").value);
+      if (!targetId) return tg.showAlert("Сначала укажите ID игрока");
+      if (isNaN(amt)) return tg.showAlert("Введите сумму GRAM");
+      const res = await fetch(`${API_URL}/api/admin/balance`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, target_user_id: targetId, mode, amount: amt })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Ошибка изменения баланса");
+      adminFoundUser = data.target_user;
+      if (data.user) state = data.user;
+      await loadAdminOverview();
+      render();
+      tg.showAlert(data.message || "Баланс обновлён");
+    }
+
+    async function decideWithdraw(requestId, approve) {
+      const res = await fetch(`${API_URL}/api/admin/withdraw-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, request_id: requestId, approve })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Ошибка обработки заявки");
+      if (data.user) state = data.user;
+      await loadAdminOverview();
+      render();
+      tg.showAlert(data.message || "Готово");
+    }
+
+    async function decideDeposit(requestId, approve) {
+      const res = await fetch(`${API_URL}/api/admin/deposit-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, request_id: requestId, approve })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Ошибка обработки депозита");
+      if (data.user) state = data.user;
+      await loadAdminOverview();
+      render();
+      tg.showAlert(data.message || "Готово");
+    }
+
     const mineBtn = document.getElementById("mineBtn");
     mineBtn.addEventListener("pointerdown", (e) => {
       if (state.energy < 1 || pendingTaps >= 12) return;
@@ -3046,6 +3464,28 @@ HTML_PAGE = """<!DOCTYPE html>
     document.getElementById("claimBossBtn").addEventListener("click", () => postAction("/api/claim-boss-reward", {}, d => `Награда босса: +${Number(d.reward_gram).toFixed(6)} GRAM`));
     document.getElementById("claimStreakBtn").addEventListener("click", () => postAction("/api/claim-streak", {}, d => `Бонус стрика: +${Number(d.reward).toFixed(8)} GRAM`));
     document.getElementById("claimGrpQuestBtn").addEventListener("click", () => postAction("/api/groups/claim-quest", {}, d => `Награда группы: +${Number(d.reward).toFixed(6)} GRAM`));
+
+    document.getElementById("adminRefreshBtn").addEventListener("click", loadAdminOverview);
+    document.getElementById("adminFindUserBtn").addEventListener("click", adminFindUser);
+    document.getElementById("adminAddBalBtn").addEventListener("click", () => adminChangeBalance("delta"));
+    document.getElementById("adminSubBalBtn").addEventListener("click", () => {
+      const raw = parseFloat(document.getElementById("adminBalValue").value);
+      adminChangeBalance("delta", isNaN(raw) ? NaN : -Math.abs(raw));
+    });
+    document.getElementById("adminSetBalBtn").addEventListener("click", () => adminChangeBalance("set"));
+    document.querySelectorAll("[data-quick-delta]").forEach(btn => {
+      btn.addEventListener("click", () => adminChangeBalance("delta", parseFloat(btn.dataset.quickDelta)));
+    });
+    document.getElementById("adminBackupBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_URL}/api/admin/backup-now`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await res.json();
+      if (!res.ok) return tg.showAlert(data.detail || "Ошибка бэкапа");
+      tg.showAlert(data.message || "Бэкап отправлен в Telegram");
+    });
 
     async function buyGramUpgrade(upgradeId) {
       await postAction("/api/buy-gram-upgrade", { upgrade_id: upgradeId });
@@ -3178,7 +3618,9 @@ HTML_PAGE = """<!DOCTYPE html>
 
     render();
     loadMeta();
-    loadState();
+    loadState().then(() => {
+      if (state.is_admin) loadAdminOverview();
+    });
   </script>
 </body>
 </html>
@@ -3218,6 +3660,83 @@ def api_state(payload: AuthPayload):
     data = verify_telegram_webapp_data(payload.init_data, BOT_TOKEN)
     uid, uname = extract_user_id(data)
     return sync_user(uid, uname)
+
+
+@app.post("/api/admin/overview")
+def api_admin_overview(payload: AuthPayload):
+    require_admin_user(payload.init_data)
+    return get_admin_overview_payload()
+
+
+@app.post("/api/admin/user")
+def api_admin_user(payload: AdminLookupUserPayload):
+    require_admin_user(payload.init_data)
+    target = get_admin_user_payload(int(payload.target_user_id))
+    return {"ok": True, "target_user": target}
+
+
+@app.post("/api/admin/balance")
+def api_admin_balance(payload: AdminBalancePayload):
+    admin_uid, admin_uname = require_admin_user(payload.init_data)
+    target_id = int(payload.target_user_id)
+    r = db.fetchone("SELECT balance FROM users WHERE user_id = ?", (target_id,))
+    if not r:
+        raise HTTPException(status_code=404, detail="Игрок не найден")
+    cur_bal = float(r[0] or 0.0)
+    amt = float(payload.amount)
+    if payload.mode == "set":
+        new_bal = max(0.0, round(amt, 10))
+        msg = f"Баланс #{target_id}: {new_bal:.8f} GRAM"
+    else:
+        new_bal = max(0.0, round(cur_bal + amt, 10))
+        sign = "+" if amt >= 0 else ""
+        msg = f"Баланс #{target_id} изменён ({sign}{amt}): {new_bal:.8f} GRAM"
+    db.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_bal, target_id))
+    return {
+        "ok": True,
+        "message": msg,
+        "target_user": get_admin_user_payload(target_id),
+        "user": get_user_dict(admin_uid),
+    }
+
+
+@app.post("/api/admin/withdraw-action")
+async def api_admin_withdraw_action(payload: AdminRequestActionPayload):
+    admin_uid, _ = require_admin_user(payload.init_data)
+    ok, msg = await process_withdrawal_decision(int(payload.request_id), bool(payload.approve))
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {
+        "ok": True,
+        "message": msg,
+        "overview": get_admin_overview_payload(),
+        "user": get_user_dict(admin_uid),
+    }
+
+
+@app.post("/api/admin/deposit-action")
+async def api_admin_deposit_action(payload: AdminRequestActionPayload):
+    admin_uid, _ = require_admin_user(payload.init_data)
+    ok, msg = await process_deposit_decision(int(payload.request_id), bool(payload.approve))
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {
+        "ok": True,
+        "message": msg,
+        "overview": get_admin_overview_payload(),
+        "user": get_user_dict(admin_uid),
+    }
+
+
+@app.post("/api/admin/backup-now")
+async def api_admin_backup_now(payload: AuthPayload):
+    require_admin_user(payload.init_data)
+    if USE_PG or not BACKUP_CHAT_ID:
+        raise HTTPException(status_code=400, detail="Бэкап SQLite в Telegram доступен при SQLite и заданном BACKUP_CHAT_ID")
+    sent = await push_db_to_telegram(force=True)
+    if not sent:
+        raise HTTPException(status_code=500, detail="Не удалось отправить бэкап в Telegram")
+    return {"ok": True, "message": "Бэкап БД отправлен и закреплён в канале"}
 
 
 @app.post("/api/mine")
@@ -4042,34 +4561,13 @@ async def cb_gram_deposit_decision(call: CallbackQuery):
         return
     action, dep_str = call.data.split(":", 1)
     dep_id = int(dep_str)
-    row = db.fetchone("SELECT user_id, amount_gram, status FROM gram_deposits WHERE id = ?", (dep_id,))
-    if not row:
-        await call.answer("Заявка не найдена", show_alert=True)
+    ok, msg = await process_deposit_decision(dep_id, approve=(action == "gd_ok"))
+    if not ok:
+        await call.answer(msg, show_alert=True)
         return
-    uid, amt, status = int(row[0]), float(row[1]), str(row[2])
-    if status != "pending":
-        await call.answer(f"Заявка уже обработана ({status})", show_alert=True)
-        return
-    if action == "gd_ok":
-        db.execute("UPDATE gram_deposits SET status = 'approved' WHERE id = ?", (dep_id,))
-        db.execute(
-            "UPDATE users SET balance = ROUND(balance + ?, 10), gram_deposited = ROUND(COALESCE(gram_deposited, 0) + ?, 10) WHERE user_id = ?",
-            (amt, amt, uid),
-        )
-        try:
-            await bot.send_message(uid, f"✅ Ваш депозит <b>{amt:.8f} GRAM</b> подтверждён и зачислен!", parse_mode="HTML")
-        except Exception:
-            pass
-        await call.message.edit_text((call.message.text or "") + "\n\n✅ <b>ЗАЧИСЛЕНО</b>", parse_mode="HTML")
-        await call.answer("Зачислено")
-    else:
-        db.execute("UPDATE gram_deposits SET status = 'rejected' WHERE id = ?", (dep_id,))
-        try:
-            await bot.send_message(uid, f"❌ Заявка на депозит <b>{amt:.8f} GRAM</b> отклонена.", parse_mode="HTML")
-        except Exception:
-            pass
-        await call.message.edit_text((call.message.text or "") + "\n\n❌ <b>ОТКЛОНЕНО</b>", parse_mode="HTML")
-        await call.answer("Отклонено")
+    mark = "\n\n✅ <b>ЗАЧИСЛЕНО</b>" if action == "gd_ok" else "\n\n❌ <b>ОТКЛОНЕНО</b>"
+    await call.message.edit_text((call.message.text or "") + mark, parse_mode="HTML")
+    await call.answer(msg)
 
 
 @dp.callback_query(F.data.startswith("wd_ok:") | F.data.startswith("wd_no:"))
@@ -4079,85 +4577,16 @@ async def cb_withdraw_decision(call: CallbackQuery):
         return
     action, wid_str = call.data.split(":", 1)
     wid = int(wid_str)
-    row = db.fetchone("SELECT user_id, amount_gram, destination, status FROM withdrawals WHERE id = ?", (wid,))
-    if not row:
-        await call.answer("Заявка не найдена", show_alert=True)
-        return
-    uid, amt, dest, status = int(row[0]), float(row[1]), str(row[2] or ""), str(row[3])
-    if status != "pending":
-        await call.answer(f"Заявка уже обработана ({status})", show_alert=True)
-        return
-
-    if action == "wd_ok":
-        payout_note = ""
-        if TON_SENDER_MNEMONIC and GRAM_TO_TON_RATE > 0 and _is_ton_address(dest):
-            ton_amt = round(amt * GRAM_TO_TON_RATE, 6)
-            try:
-                tx_hash = await send_ton_payout(
-                    to_address=dest,
-                    ton_amount=ton_amt,
-                    comment=f"Gram Miner #{wid}",
-                )
-                payout_note = f"\n⛓️ Отправлено в TON: <b>{ton_amt} TON</b> (<code>{tx_hash}</code>)"
-            except Exception as e:
-                await call.answer(f"Ошибка отправки TON: {e}", show_alert=True)
-                await call.message.reply(
-                    f"⚠️ <b>Автоотправка TON по заявке #{wid} не прошла:</b>\n<code>{e}</code>\n"
-                    f"Заявка оставлена в статусе <b>pending</b>.",
-                    parse_mode="HTML",
-                )
-                return
-        elif CRYPTO_PAY_TOKEN and GRAM_TO_PAYOUT_RATE > 0:
-            payout_amt = round(amt * GRAM_TO_PAYOUT_RATE, 8)
-            target_tg_id = _parse_tg_user_id(dest) or uid
-            if payout_amt > 0:
-                try:
-                    tx = await cryptopay_transfer(
-                        user_id=target_tg_id,
-                        amount=payout_amt,
-                        spend_id=f"wd_{wid}_{uuid.uuid4().hex[:8]}",
-                        comment=f"Gram Miner: вывод #{wid} ({amt:.8f} GRAM)",
-                    )
-                    tx_id = tx.get("transfer_id", "")
-                    payout_note = f"\n💸 Автоперевод: <b>{payout_amt} {PAYOUT_ASSET}</b> (ID <code>{tx_id}</code>)"
-                except Exception as e:
-                    await call.answer(f"Ошибка автоперевода: {e}", show_alert=True)
-                    await call.message.reply(
-                        f"⚠️ <b>Автоперевод по заявке #{wid} не прошёл:</b>\n<code>{e}</code>\n"
-                        f"Заявка оставлена в статусе <b>pending</b>.",
-                        parse_mode="HTML",
-                    )
-                    return
-
-        db.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (wid,))
-        try:
-            await bot.send_message(
-                uid,
-                f"✅ Ваша заявка на вывод <b>{amt:.8f} GRAM</b> одобрена!{payout_note}",
+    ok, msg = await process_withdrawal_decision(wid, approve=(action == "wd_ok"))
+    if not ok:
+        await call.answer(msg, show_alert=True)
+        if action == "wd_ok":
+            await call.message.reply(
+                f"⚠️ <b>Не удалось одобрить заявку #{wid}:</b>\n<code>{msg}</code>\n"
+                f"Заявка оставлена в статусе <b>pending</b>.",
                 parse_mode="HTML",
             )
-        except Exception:
-            pass
-        await call.message.edit_text(
-            (call.message.text or "") + f"\n\n✅ <b>ОДОБРЕНО</b>{payout_note}",
-            parse_mode="HTML",
-        )
-        await call.answer("Одобрено")
-    else:
-        db.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", (wid,))
-        db.execute(
-            "UPDATE users SET balance = ROUND(balance + ?, 10), gram_withdrawn = ROUND(GREATEST(0, COALESCE(gram_withdrawn, 0) - ?), 10) WHERE user_id = ?"
-            if USE_PG
-            else "UPDATE users SET balance = ROUND(balance + ?, 10), gram_withdrawn = ROUND(MAX(0, COALESCE(gram_withdrawn, 0) - ?), 10) WHERE user_id = ?",
-            (amt, amt, uid),
-        )
-        try:
-            await bot.send_message(
-                uid,
-                f"❌ Заявка на вывод <b>{amt:.8f} GRAM</b> отклонена. Средства возвращены на баланс.",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-        await call.message.edit_text((call.message.text or "") + "\n\n❌ <b>ОТКЛОНЕНО</b>", parse_mode="HTML")
-        await call.answer("Отклонено")
+        return
+    mark = "\n\n✅ <b>ОДОБРЕНО</b>" if action == "wd_ok" else "\n\n❌ <b>ОТКЛОНЕНО</b>"
+    await call.message.edit_text((call.message.text or "") + mark, parse_mode="HTML")
+    await call.answer(msg)
