@@ -16,6 +16,7 @@ import httpx
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -43,6 +44,8 @@ if not BOT_TOKEN:
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SQLITE_PATH = os.getenv("SQLITE_PATH", "gram_miner.db").strip()
+BACKUP_CHAT_ID = int(os.getenv("BACKUP_CHAT_ID", "0") or "0")
+BACKUP_INTERVAL_SEC = int(os.getenv("BACKUP_INTERVAL_SEC", "180") or "180")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://miner-g6xq.onrender.com").strip()
 
@@ -346,6 +349,15 @@ MONTHLY_QUESTS = [
 ALL_QUESTS = DAILY_QUESTS + WEEKLY_QUESTS + MONTHLY_QUESTS
 USE_PG = bool(DATABASE_URL)
 
+_db_dirty = False
+_backup_lock = asyncio.Lock()
+
+
+def mark_db_dirty():
+    global _db_dirty
+    if not USE_PG and BACKUP_CHAT_ID:
+        _db_dirty = True
+
 
 def _is_admin(user_id: int) -> bool:
     return bool(ADMIN_ID) and int(user_id) == int(ADMIN_ID)
@@ -408,6 +420,9 @@ class DBAdapter:
             self.conn = psycopg2.connect(DATABASE_URL, sslmode="require")
             self.conn.autocommit = True
         else:
+            parent_dir = os.path.dirname(os.path.abspath(SQLITE_PATH))
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
             self.conn = sqlite3.connect(SQLITE_PATH, check_same_thread=False)
 
     def _sql(self, query: str) -> str:
@@ -433,6 +448,7 @@ class DBAdapter:
         cur = self.conn.cursor()
         cur.execute(sql, params)
         self.conn.commit()
+        mark_db_dirty()
         return cur
 
     def fetchone(self, query: str, params: tuple = ()):
@@ -474,6 +490,7 @@ class DBAdapter:
             (name, owner_id, created_at),
         )
         self.conn.commit()
+        mark_db_dirty()
         return int(cur.lastrowid)
 
     def insert_withdrawal(self, user_id: int, amount_gram: float, destination: str, created_at: float) -> int:
@@ -493,6 +510,7 @@ class DBAdapter:
             (user_id, amount_gram, destination, created_at),
         )
         self.conn.commit()
+        mark_db_dirty()
         return int(cur.lastrowid)
 
     def insert_gram_deposit(self, user_id: int, amount_gram: float, tx_hash: str, created_at: float) -> int:
@@ -512,6 +530,7 @@ class DBAdapter:
             (user_id, amount_gram, tx_hash, created_at),
         )
         self.conn.commit()
+        mark_db_dirty()
         return int(cur.lastrowid)
 
     def upsert_invoice(
@@ -728,10 +747,97 @@ class DBAdapter:
         """)
 
 
-db = DBAdapter()
-db.init_schema()
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+
+
+def _build_sqlite_snapshot_bytes() -> bytes:
+    tmp_path = f"{SQLITE_PATH}.backup_tmp"
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+    src = sqlite3.connect(SQLITE_PATH)
+    dst = sqlite3.connect(tmp_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    try:
+        with open(tmp_path, "rb") as f:
+            return f.read()
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+async def restore_db_from_telegram():
+    if USE_PG or not BACKUP_CHAT_ID:
+        return
+    try:
+        chat = await bot.get_chat(BACKUP_CHAT_ID)
+        pinned = getattr(chat, "pinned_message", None)
+        doc = getattr(pinned, "document", None) if pinned else None
+        if not doc or not doc.file_id:
+            logger.info("Закреплённый бэкап SQLite в канале %s не найден", BACKUP_CHAT_ID)
+            return
+        tg_file = await bot.get_file(doc.file_id)
+        buf = await bot.download_file(tg_file.file_path)
+        data = buf.read() if hasattr(buf, "read") else bytes(buf)
+        if not data:
+            return
+        parent_dir = os.path.dirname(os.path.abspath(SQLITE_PATH))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        with open(SQLITE_PATH, "wb") as f:
+            f.write(data)
+        logger.info("База %s восстановлена из Telegram (%s байт)", SQLITE_PATH, len(data))
+    except Exception as e:
+        logger.warning("Не удалось восстановить базу из Telegram: %s", e)
+
+
+async def push_db_to_telegram(force: bool = False):
+    global _db_dirty
+    if USE_PG or not BACKUP_CHAT_ID or not os.path.exists(SQLITE_PATH):
+        return
+    async with _backup_lock:
+        if not _db_dirty and not force:
+            return
+        try:
+            snap = await asyncio.to_thread(_build_sqlite_snapshot_bytes)
+            filename = os.path.basename(SQLITE_PATH) or "gram_miner.db"
+            caption = f"💾 Бэкап БД • {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+            msg = await bot.send_document(
+                chat_id=BACKUP_CHAT_ID,
+                document=BufferedInputFile(snap, filename=filename),
+                caption=caption,
+                disable_notification=True,
+            )
+            try:
+                await bot.pin_chat_message(
+                    chat_id=BACKUP_CHAT_ID,
+                    message_id=msg.message_id,
+                    disable_notification=True,
+                )
+            except Exception as e:
+                logger.warning("Не удалось закрепить бэкап в канале: %s", e)
+            _db_dirty = False
+            logger.info("Бэкап %s отправлен в Telegram", filename)
+        except Exception as e:
+            logger.warning("Ошибка отправки бэкапа в Telegram: %s", e)
+
+
+async def db_backup_loop():
+    while True:
+        try:
+            await push_db_to_telegram(force=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("Ошибка цикла бэкапа БД: %s", e)
+        await asyncio.sleep(BACKUP_INTERVAL_SEC)
+
+
+db: DBAdapter | None = None
 
 
 def calc_cost(up: dict, current_level: int) -> float:
@@ -1676,20 +1782,27 @@ async def rates_poller_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global db
+    await restore_db_from_telegram()
+    db = DBAdapter()
+    db.init_schema()
     ensure_active_boss(time.time())
     await refresh_market_rates_once()
     poll_task = asyncio.create_task(dp.start_polling(bot))
     rates_task = asyncio.create_task(rates_poller_loop())
+    backup_task = asyncio.create_task(db_backup_loop())
     try:
         yield
     finally:
+        backup_task.cancel()
         rates_task.cancel()
         poll_task.cancel()
-        for t in (rates_task, poll_task):
+        for t in (backup_task, rates_task, poll_task):
             try:
                 await t
             except asyncio.CancelledError:
                 pass
+        await push_db_to_telegram(force=False)
         await bot.session.close()
 
 
